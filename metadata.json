@@ -1,0 +1,6 @@
+{
+  "name": "VYBES",
+  "description": "Your Life. Your Vibe. Your VYBES. Social media with integrated full-length music streaming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,352 @@
+{
+  "entities": {
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Owner-only private user account settings and PII.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID." },
+        "email": { "type": "string", "description": "User email address (PII, owner-only)." },
+        "dateOfBirth": { "type": "string", "description": "ISO date YYYY-MM-DD (PII, owner-only)." },
+        "age": { "type": "integer", "description": "Verified age in years (owner-only, >= 13)." },
+        "profileCompleted": { "type": "boolean", "description": "Whether initial registration/setup is complete." },
+        "privateAccount": { "type": "boolean" },
+        "showMusicActivity": { "type": "boolean" },
+        "notifyLikes": { "type": "boolean" },
+        "notifyComments": { "type": "boolean" },
+        "notifyMessages": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "privateAccount", "showMusicActivity", "notifyLikes", "notifyComments", "notifyMessages", "createdAt", "updatedAt"]
+    },
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Case-insensitive unique username reservation doc keyed by lowercase username. Contains no PII.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Public-safe creator profile and optional currently playing music vibe.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "username": { "type": "string" },
+        "bio": { "type": "string" },
+        "avatarUrl": { "type": "string" },
+        "followersCount": { "type": "integer" },
+        "followingCount": { "type": "integer" },
+        "postsCount": { "type": "integer" },
+        "showMusicActivity": { "type": "boolean" },
+        "nowPlayingTrackId": { "type": "string" },
+        "nowPlayingTitle": { "type": "string" },
+        "nowPlayingArtist": { "type": "string" },
+        "nowPlayingArtUrl": { "type": "string" },
+        "nowPlayingStreamUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "username", "followersCount", "followingCount", "postsCount", "showMusicActivity", "createdAt", "updatedAt"]
+    },
+    "Post": {
+      "title": "Post",
+      "description": "Social media photo/video post with optional attached music track.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "authorAvatarUrl": { "type": "string" },
+        "mediaUrl": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["PHOTO", "VIDEO"] },
+        "caption": { "type": "string" },
+        "hashtags": { "type": "array" },
+        "attachedTrackId": { "type": "string" },
+        "attachedTrackTitle": { "type": "string" },
+        "attachedTrackArtist": { "type": "string" },
+        "attachedTrackArtUrl": { "type": "string" },
+        "attachedTrackStreamUrl": { "type": "string" },
+        "attachedTrackDurationMs": { "type": "integer" },
+        "likesCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "authorUsername", "mediaUrl", "mediaType", "caption", "likesCount", "commentsCount", "createdAt", "updatedAt"]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "Comment on a post or reel.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "authorAvatarUrl": { "type": "string" },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "text", "createdAt"]
+    },
+    "LikeRecord": {
+      "title": "LikeRecord",
+      "description": "Per-user like marker doc keyed by userId.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdAt"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "24-hour story with optional attached music.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorAvatarUrl": { "type": "string" },
+        "mediaUrl": { "type": "string" },
+        "caption": { "type": "string" },
+        "attachedTrackId": { "type": "string" },
+        "attachedTrackTitle": { "type": "string" },
+        "attachedTrackArtist": { "type": "string" },
+        "attachedTrackArtUrl": { "type": "string" },
+        "attachedTrackStreamUrl": { "type": "string" },
+        "attachedTrackDurationMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAtMs": { "type": "integer" }
+      },
+      "required": ["authorId", "authorName", "mediaUrl", "createdAt", "expiresAtMs"]
+    },
+    "Reel": {
+      "title": "Reel",
+      "description": "Vertical short-form reel with attached music.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "authorAvatarUrl": { "type": "string" },
+        "mediaUrl": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["PHOTO", "VIDEO"] },
+        "caption": { "type": "string" },
+        "hashtags": { "type": "array" },
+        "attachedTrackId": { "type": "string" },
+        "attachedTrackTitle": { "type": "string" },
+        "attachedTrackArtist": { "type": "string" },
+        "attachedTrackArtUrl": { "type": "string" },
+        "attachedTrackStreamUrl": { "type": "string" },
+        "attachedTrackDurationMs": { "type": "integer" },
+        "likesCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "authorUsername", "mediaUrl", "mediaType", "caption", "likesCount", "commentsCount", "createdAt", "updatedAt"]
+    },
+    "SavedTrack": {
+      "title": "SavedTrack",
+      "description": "Music track metadata stored in user liked tracks, recently played, or downloads.",
+      "type": "object",
+      "properties": {
+        "trackId": { "type": "string" },
+        "title": { "type": "string" },
+        "artist": { "type": "string" },
+        "album": { "type": "string" },
+        "genre": { "type": "string" },
+        "artworkUrl": { "type": "string" },
+        "streamUrl": { "type": "string" },
+        "durationMs": { "type": "integer" },
+        "provider": { "type": "string" },
+        "localUri": { "type": "string" },
+        "downloadable": { "type": "boolean" },
+        "fullTrackAvailable": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["trackId", "title", "artist", "streamUrl", "durationMs", "provider", "createdAt", "updatedAt"]
+    },
+    "Playlist": {
+      "title": "Playlist",
+      "description": "User-created or collaborative playlist.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "ownerName": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "coverArtUrl": { "type": "string" },
+        "collaborative": { "type": "boolean" },
+        "publicVisible": { "type": "boolean" },
+        "collaboratorUids": { "type": "array" },
+        "tracks": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ownerName", "title", "collaborative", "publicVisible", "collaboratorUids", "tracks", "createdAt", "updatedAt"]
+    },
+    "SavedPost": {
+      "title": "SavedPost",
+      "description": "Reference to a bookmarked post.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "createdAt"]
+    },
+    "FollowEdge": {
+      "title": "FollowEdge",
+      "description": "Directed follow relationship keyed by followerId_targetId.",
+      "type": "object",
+      "properties": {
+        "followerId": { "type": "string" },
+        "targetId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["followerId", "targetId", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Direct or group chat thread.",
+      "type": "object",
+      "properties": {
+        "memberUids": { "type": "array" },
+        "memberNames": { "type": "object" },
+        "memberAvatars": { "type": "object" },
+        "groupChat": { "type": "boolean" },
+        "groupName": { "type": "string" },
+        "lastMessage": { "type": "string" },
+        "lastMessageSenderId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["memberUids", "groupChat", "lastMessage", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Message inside a DM or group conversation.",
+      "type": "object",
+      "properties": {
+        "memberUids": { "type": "array" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "text": { "type": "string" },
+        "messageType": { "type": "string", "enum": ["TEXT", "TRACK", "PLAYLIST", "POST"] },
+        "sharedTrackId": { "type": "string" },
+        "sharedTrackTitle": { "type": "string" },
+        "sharedTrackArtist": { "type": "string" },
+        "sharedTrackArtUrl": { "type": "string" },
+        "sharedTrackStreamUrl": { "type": "string" },
+        "sharedTrackDurationMs": { "type": "integer" },
+        "sharedPlaylistId": { "type": "string" },
+        "sharedPlaylistTitle": { "type": "string" },
+        "sharedPostId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["memberUids", "senderId", "senderName", "text", "messageType", "createdAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Activity notification delivered to a user.",
+      "type": "object",
+      "properties": {
+        "targetUserId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderAvatarUrl": { "type": "string" },
+        "type": { "type": "string", "enum": ["LIKE", "COMMENT", "FOLLOW", "MESSAGE", "PLAYLIST"] },
+        "message": { "type": "string" },
+        "refId": { "type": "string" },
+        "readFlag": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["targetUserId", "senderId", "senderName", "type", "message", "readFlag", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Owner-only private user account settings and email."
+    },
+    "/users/{userId}/liked_tracks/{trackId}": {
+      "schema": { "$ref": "#/entities/SavedTrack" },
+      "description": "User liked full-length tracks."
+    },
+    "/users/{userId}/recently_played/{trackId}": {
+      "schema": { "$ref": "#/entities/SavedTrack" },
+      "description": "User listening history."
+    },
+    "/users/{userId}/downloads/{trackId}": {
+      "schema": { "$ref": "#/entities/SavedTrack" },
+      "description": "Metadata for authorized offline downloaded tracks."
+    },
+    "/users/{userId}/saved_posts/{postId}": {
+      "schema": { "$ref": "#/entities/SavedPost" },
+      "description": "Bookmarked posts for user."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Notifications inbox."
+    },
+    "/public_profiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public creator profiles and currently playing vibe."
+    },
+    "/usernames/{username}": {
+      "schema": { "$ref": "#/entities/UsernameReservation" },
+      "description": "Atomic lowercase username uniqueness registry (no list allowed, exact get only, no PII)."
+    },
+    "/follows/{followId}": {
+      "schema": { "$ref": "#/entities/FollowEdge" },
+      "description": "Follow graph edges keyed by followerId_targetId."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/Post" },
+      "description": "Social feed posts with optional attached music."
+    },
+    "/posts/{postId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/Comment" },
+      "description": "Post comments."
+    },
+    "/posts/{postId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/LikeRecord" },
+      "description": "Post likes."
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/Story" },
+      "description": "Ephemeral stories with optional music."
+    },
+    "/reels/{reelId}": {
+      "schema": { "$ref": "#/entities/Reel" },
+      "description": "Vertical reels with attached music."
+    },
+    "/reels/{reelId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/Comment" },
+      "description": "Reel comments."
+    },
+    "/reels/{reelId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/LikeRecord" },
+      "description": "Reel likes."
+    },
+    "/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/Playlist" },
+      "description": "Personal and collaborative playlists."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Direct messages and group chat rooms."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages with denormalized memberUids."
+    }
+  }
+}

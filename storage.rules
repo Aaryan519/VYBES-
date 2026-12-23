@@ -1,0 +1,117 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidFileName(name) {
+      return name is string &&
+        name.size() >= 1 &&
+        name.size() <= 160 &&
+        name.matches('^[a-zA-Z0-9._\\-]+$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.get('superAdmin', false) == true ||
+        request.auth.token.get('role', '') == 'SUPER_ADMIN' ||
+        request.auth.token.get('role', '') == 'ADMIN' ||
+        request.auth.token.get('role', '') == 'MODERATOR'
+      );
+    }
+
+    function isImage() {
+      return request.resource != null &&
+        request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+    }
+
+    function isVideo() {
+      return request.resource != null &&
+        request.resource.contentType.matches('video/(mp4|webm|quicktime)');
+    }
+
+    function isAudio() {
+      return request.resource != null &&
+        request.resource.contentType.matches('audio/(mpeg|mp4|aac|m4a|ogg|wav)');
+    }
+
+    // Named Enterprise Firestore database for cross-service authorization checks
+    function conversationData(conversationId) {
+      return firestore.get(/databases/ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854/documents/conversations/$(conversationId)).data;
+    }
+
+    // Default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Avatars: owner write (<= 5 MB image), signed-in read
+    match /avatars/{userId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(userId) && isValidFileName(fileName) &&
+        isImage() && request.resource.size <= 5 * 1024 * 1024;
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // Posts & Carousels: owner write (<= 15 MB image or <= 60 MB video)
+    match /posts/{userId}/{postId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(userId) && isValidFileName(fileName) && (
+        (isImage() && request.resource.size <= 15 * 1024 * 1024) ||
+        (isVideo() && request.resource.size <= 60 * 1024 * 1024)
+      );
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // Reels: owner write (<= 100 MB video or <= 15 MB cover image)
+    match /reels/{userId}/{reelId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(userId) && isValidFileName(fileName) && (
+        (isVideo() && request.resource.size <= 100 * 1024 * 1024) ||
+        (isImage() && request.resource.size <= 15 * 1024 * 1024)
+      );
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // Stories: owner write (<= 40 MB video or <= 10 MB image)
+    match /stories/{userId}/{storyId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(userId) && isValidFileName(fileName) && (
+        (isVideo() && request.resource.size <= 40 * 1024 * 1024) ||
+        (isImage() && request.resource.size <= 10 * 1024 * 1024)
+      );
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // DM Attachments & Voice Notes: strictly restricted to conversation memberUids
+    match /messages/{conversationId}/{senderId}/{fileName} {
+      allow read: if isSignedIn() &&
+        request.auth.uid in conversationData(conversationId).memberUids;
+      allow create, update: if isOwner(senderId) && isValidFileName(fileName) &&
+        request.auth.uid in conversationData(conversationId).memberUids && (
+          (isImage() && request.resource.size <= 12 * 1024 * 1024) ||
+          (isVideo() && request.resource.size <= 50 * 1024 * 1024) ||
+          (isAudio() && request.resource.size <= 10 * 1024 * 1024)
+        );
+      allow delete: if isOwner(senderId);
+    }
+
+    // Music curation artwork: Music Managers / Admins only
+    match /music_curation/{fileName} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidFileName(fileName) && (
+        request.auth.token.get('superAdmin', false) == true ||
+        request.auth.token.get('role', '') == 'SUPER_ADMIN' ||
+        request.auth.token.get('role', '') == 'ADMIN' ||
+        request.auth.token.get('role', '') == 'MUSIC_MANAGER'
+      ) && isImage() && request.resource.size <= 10 * 1024 * 1024;
+      allow delete: if isAdmin();
+    }
+  }
+}
