@@ -16,6 +16,7 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,7 +46,24 @@ class VybesFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         VybesNotificationChannels.ensureCreated(applicationContext)
-        val type = message.data["type"]?.trim()?.uppercase().orEmpty().ifBlank { "GENERAL" }
+        val rawType = message.data["type"]
+        if (com.example.call.CallFcmPayloadParser.isCallEventType(rawType)) {
+            val payloadData = message.data.toMap()
+            serviceScope.launch {
+                try {
+                    com.example.call.VybesCallRuntime
+                        .coordinator(applicationContext)
+                        .handleRawFcmData(payloadData)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Call FCM handling failed: ${e.javaClass.simpleName}")
+                }
+            }
+            return
+        }
+
+        val type = VybesNotificationPreferencePolicy.normalizeType(rawType)
         val refId = message.data["refId"].orEmpty()
         val title = message.notification?.title ?: message.data["title"] ?: "VYBES"
         val body = message.notification?.body ?: message.data["body"] ?: "You have a new update on VYBES."
@@ -57,8 +75,30 @@ class VybesFirebaseMessagingService : FirebaseMessagingService() {
     }
 
     private suspend fun shouldDisplayForCurrentUser(type: String): Boolean {
-        if (type == "SECURITY" || type == "TEAM_INVITE" || type == "ANNOUNCEMENT") return true
-        val uid = Firebase.auth.currentUser?.uid ?: return false
+        if (VybesNotificationPreferencePolicy.isCritical(type)) {
+            return true
+        }
+        val uid = Firebase.auth.currentUser?.uid
+        if (uid == null) {
+            return VybesNotificationPreferencePolicy.shouldDisplay(
+                VybesNotificationPreferencePolicy.resolve(
+                    rawType = type,
+                    isAuthenticated = false,
+                    prefValue = null,
+                    readFailed = false
+                )
+            )
+        }
+        val prefKey = VybesNotificationPreferencePolicy.prefKeyForType(type)
+            ?: return VybesNotificationPreferencePolicy.shouldDisplay(
+                VybesNotificationPreferencePolicy.resolve(
+                    rawType = type,
+                    isAuthenticated = true,
+                    prefValue = null,
+                    readFailed = false
+                )
+            )
+
         return try {
             val dbId = applicationContext.getString(R.string.firestore_database_id)
             val snap = FirebaseFirestore.getInstance(dbId)
@@ -66,20 +106,27 @@ class VybesFirebaseMessagingService : FirebaseMessagingService() {
                 .document(uid)
                 .get()
                 .await()
-            val prefKey = when (type) {
-                "LIKE" -> "notifyLikes"
-                "COMMENT" -> "notifyComments"
-                "MESSAGE" -> "notifyMessages"
-                "FOLLOW" -> "notifyFollows"
-                "MENTION" -> "notifyMentions"
-                "STORY" -> "notifyStories"
-                "REEL" -> "notifyReels"
-                "REQUEST" -> "notifyRequests"
-                else -> return true
-            }
-            snap.getBoolean(prefKey) != false
-        } catch (_: Exception) {
-            true
+            val decision = VybesNotificationPreferencePolicy.resolve(
+                rawType = type,
+                isAuthenticated = true,
+                prefValue = snap.getBoolean(prefKey),
+                readFailed = false
+            )
+            VybesNotificationPreferencePolicy.shouldDisplay(decision)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val decision = VybesNotificationPreferencePolicy.resolve(
+                rawType = type,
+                isAuthenticated = true,
+                prefValue = null,
+                readFailed = true
+            )
+            Log.w(
+                TAG,
+                VybesNotificationPreferencePolicy.formatFailureLog(type, e.javaClass.simpleName, decision)
+            )
+            VybesNotificationPreferencePolicy.shouldDisplay(decision)
         }
     }
 

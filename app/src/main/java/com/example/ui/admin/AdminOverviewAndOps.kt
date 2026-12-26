@@ -336,15 +336,20 @@ fun AdminModerationSection(
     reels: List<Reel>,
     stories: List<Story>,
     canModerate: Boolean,
-    onDeleteContent: (collection: String, docId: String, reason: String) -> Unit
+    isBusy: Boolean = false,
+    onDeleteContent: (collection: String, docId: String, reason: String) -> Unit,
+    onDeleteMediaPrefix: (prefix: String) -> Unit = {}
 ) {
     var tab by remember { mutableStateOf("POSTS") }
     var deleteTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var deleteTargetSuggestedPrefix by remember { mutableStateOf("") }
+    var purgePrefixTarget by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             listOf("POSTS" to posts.size, "REELS" to reels.size, "STORIES" to stories.size).forEach { (key, count) ->
                 FilterChip(
@@ -354,6 +359,15 @@ fun AdminModerationSection(
                     colors = FilterChipDefaults.filterChipColors(selectedContainerColor = ElectricPurple, selectedLabelColor = TextPrimary),
                     modifier = Modifier.height(48.dp)
                 )
+            }
+        }
+        if (canModerate) {
+            TextButton(
+                enabled = !isBusy,
+                onClick = { purgePrefixTarget = "" },
+                modifier = Modifier.padding(horizontal = 12.dp).testTag("admin_open_purge_prefix_btn")
+            ) {
+                Text("Purge Storage Prefix (Cloud Function)", color = CoralError)
             }
         }
 
@@ -368,8 +382,11 @@ fun AdminModerationSection(
                         title = "@${p.authorUsername} • ${p.mediaType}",
                         subtitle = p.caption.ifBlank { "(No caption)" },
                         meta = "${p.likesCount} likes • ${p.commentsCount} comments • ${MediaUtils.formatRelativeTime(p.createdAt)}",
-                        canDelete = canModerate,
-                        onDelete = { deleteTarget = Triple("posts", p.id, "Post by @${p.authorUsername}") }
+                        canDelete = canModerate && !isBusy,
+                        onDelete = {
+                            deleteTargetSuggestedPrefix = if (p.authorId.isNotBlank() && p.id.isNotBlank()) "posts/${p.authorId}/${p.id}/" else ""
+                            deleteTarget = Triple("posts", p.id, "Post by @${p.authorUsername}")
+                        }
                     )
                 }
                 "REELS" -> items(reels, key = { it.id }) { r ->
@@ -377,8 +394,11 @@ fun AdminModerationSection(
                         title = "@${r.authorUsername} • Reel",
                         subtitle = r.caption.ifBlank { "(No caption)" },
                         meta = "${r.likesCount} likes • ${r.savesCount} saves • ${MediaUtils.formatRelativeTime(r.createdAt)}",
-                        canDelete = canModerate,
-                        onDelete = { deleteTarget = Triple("reels", r.id, "Reel by @${r.authorUsername}") }
+                        canDelete = canModerate && !isBusy,
+                        onDelete = {
+                            deleteTargetSuggestedPrefix = if (r.authorId.isNotBlank() && r.id.isNotBlank()) "reels/${r.authorId}/${r.id}/" else ""
+                            deleteTarget = Triple("reels", r.id, "Reel by @${r.authorUsername}")
+                        }
                     )
                 }
                 else -> items(stories, key = { it.id }) { s ->
@@ -386,8 +406,11 @@ fun AdminModerationSection(
                         title = "${s.authorName} • Story (${s.audience})",
                         subtitle = s.caption.ifBlank { "(Visual story)" },
                         meta = "${s.viewersCount} views • ${MediaUtils.formatRelativeTime(s.createdAt)}",
-                        canDelete = canModerate,
-                        onDelete = { deleteTarget = Triple("stories", s.id, "Story by ${s.authorName}") }
+                        canDelete = canModerate && !isBusy,
+                        onDelete = {
+                            deleteTargetSuggestedPrefix = if (s.authorId.isNotBlank() && s.id.isNotBlank()) "stories/${s.authorId}/${s.id}/" else ""
+                            deleteTarget = Triple("stories", s.id, "Story by ${s.authorName}")
+                        }
                     )
                 }
             }
@@ -401,16 +424,31 @@ fun AdminModerationSection(
             containerColor = ObsidianSurface,
             title = { Text("Remove $label?", color = CoralError) },
             text = {
-                OutlinedTextField(
-                    value = reason,
-                    onValueChange = { reason = it },
-                    label = { Text("Moderation reason (logged)") },
-                    colors = vybesTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = reason,
+                        onValueChange = { reason = it },
+                        label = { Text("Moderation reason (logged)") },
+                        colors = vybesTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (deleteTargetSuggestedPrefix.isNotBlank()) {
+                        TextButton(
+                            enabled = !isBusy,
+                            onClick = {
+                                val pref = deleteTargetSuggestedPrefix
+                                deleteTarget = null
+                                purgePrefixTarget = pref
+                            }
+                        ) {
+                            Text("Purge Storage Prefix Instead", color = CoralError)
+                        }
+                    }
+                }
             },
             confirmButton = {
                 Button(
+                    enabled = !isBusy,
                     onClick = {
                         onDeleteContent(collection, docId, reason)
                         deleteTarget = null
@@ -419,6 +457,49 @@ fun AdminModerationSection(
                 ) { Text("Remove") }
             },
             dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel", color = TextSecondary) } }
+        )
+    }
+
+    purgePrefixTarget?.let { initial ->
+        var prefixInput by remember(initial) { mutableStateOf(initial) }
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) purgePrefixTarget = null },
+            containerColor = ObsidianSurface,
+            title = { Text("Purge Storage Prefix?", color = CoralError) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Permanently deletes objects under the specified prefix inside the dedicated vybes-kxzpmr-media bucket via deleteMediaPrefix. Allowed roots: avatars/, posts/, reels/, stories/.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = prefixInput,
+                        onValueChange = { prefixInput = it },
+                        label = { Text("Storage prefix") },
+                        placeholder = { Text("posts/{uid}/{postId}/") },
+                        singleLine = true,
+                        colors = vybesTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth().testTag("admin_purge_prefix_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy && prefixInput.trim().isNotEmpty(),
+                    onClick = {
+                        onDeleteMediaPrefix(prefixInput.trim())
+                        purgePrefixTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CoralError),
+                    modifier = Modifier.testTag("admin_purge_prefix_confirm_btn")
+                ) { Text("Purge Objects") }
+            },
+            dismissButton = {
+                TextButton(enabled = !isBusy, onClick = { purgePrefixTarget = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
         )
     }
 }

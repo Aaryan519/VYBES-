@@ -79,11 +79,14 @@ import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.data.firebase.AccountValidation
+import com.example.data.firebase.EmailSignInOutcome
 import com.example.data.firebase.VybesRepository
 import com.example.data.firebase.onGoogleSignInClicked
-import com.example.data.firebase.signInWithEmail
+import com.example.data.firebase.signInWithEmailOutcome
 import com.example.data.firebase.signUpWithEmail
+import com.example.ui.components.SmsMfaChallengeDialog
 import com.example.ui.components.vybesTextFieldColors
+import com.example.util.PendingMfaChallenge
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ElectricPurpleBright
@@ -121,9 +124,11 @@ fun AuthScreen(
     var mode by remember { mutableStateOf(AuthMode.WELCOME) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var pendingMfaChallenge by remember { mutableStateOf<PendingMfaChallenge?>(null) }
 
     if (mode != AuthMode.WELCOME) {
         BackHandler {
+            pendingMfaChallenge = null
             errorMessage = null
             mode = AuthMode.WELCOME
         }
@@ -147,6 +152,11 @@ fun AuthScreen(
             onAuthCancelled = {
                 isLoading = false
                 errorMessage = "Sign-in was cancelled. Select an account to continue."
+            },
+            onMfaRequired = { challenge ->
+                isLoading = false
+                errorMessage = null
+                pendingMfaChallenge = challenge
             }
         )
     }
@@ -223,15 +233,23 @@ fun AuthScreen(
                         errorMessage = null
                         isLoading = true
                         scope.launch {
-                            signInWithEmail(validEmail.getOrThrow(), password)
-                                .onSuccess {
+                            when (val outcome = signInWithEmailOutcome(validEmail.getOrThrow(), password)) {
+                                is EmailSignInOutcome.Success -> {
+                                    pendingMfaChallenge = null
                                     isLoading = false
                                     onAuthSuccess()
                                 }
-                                .onFailure { err ->
+                                is EmailSignInOutcome.MfaRequired -> {
                                     isLoading = false
-                                    errorMessage = err.message ?: "Unable to log in."
+                                    errorMessage = null
+                                    pendingMfaChallenge = outcome.challenge
                                 }
+                                is EmailSignInOutcome.Failure -> {
+                                    pendingMfaChallenge = null
+                                    isLoading = false
+                                    errorMessage = outcome.message
+                                }
+                            }
                         }
                     }
                 )
@@ -305,6 +323,23 @@ fun AuthScreen(
                     }
                 )
             }
+        }
+
+        pendingMfaChallenge?.let { challenge ->
+            SmsMfaChallengeDialog(
+                challenge = challenge,
+                onVerified = {
+                    pendingMfaChallenge = null
+                    errorMessage = null
+                    onAuthSuccess()
+                },
+                onCancel = { cancelMessage ->
+                    pendingMfaChallenge = null
+                    if (!cancelMessage.isNullOrBlank()) {
+                        errorMessage = cancelMessage
+                    }
+                }
+            )
         }
     }
 }

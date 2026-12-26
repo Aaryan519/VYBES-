@@ -5,12 +5,15 @@
   "description": "Server-side Firebase Cloud Functions for VYBES Admin RBAC, Team Invitations, Audit Logs, FCM Notifications, Account Deletion Cleanup, and Music Recommendations.",
   "main": "lib/index.js",
   "engines": {
-    "node": "20"
+    "node": "22"
   },
   "scripts": {
     "build": "tsc",
+    "test": "node --test src/guards.test.ts src/counterLogic.test.ts src/phase24Logic.test.ts src/callsLogic.test.ts scripts/migrate_data_urls.test.js scripts/migrate_vybes_claims.test.js",
+    "verify:config": "node scripts/validate_env.js",
     "serve": "npm run build && firebase emulators:start --only functions",
-    "deploy": "firebase deploy --only functions"
+    "deploy": "node -e \"console.error('BLOCKED: Unscoped functions deploy is disabled on shared project gen-lang-client-0495321550. Verify firebase functions:list, switch codebase to vybes-kxzpmr, and run scripts/deploy_functions.sh.'); process.exit(1);\"",
+    "deploy:guarded": "bash ../scripts/deploy_functions.sh"
   },
   "dependencies": {
     "firebase-admin": "^13.0.0",

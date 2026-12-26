@@ -205,8 +205,10 @@ fun FollowersFollowingSheet(
     title: String,
     profiles: List<PublicProfile>,
     followingIds: Set<String>,
+    pendingRequestIds: Set<String> = emptySet(),
     currentUid: String,
     onToggleFollow: (String) -> Unit,
+    onRemoveFollower: ((String) -> Unit)? = null,
     onOpenProfile: (PublicProfile) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -232,6 +234,7 @@ fun FollowersFollowingSheet(
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(profiles, key = { it.userId }) { p ->
                         val isFollowing = followingIds.contains(p.userId)
+                        val isRequested = pendingRequestIds.contains(p.userId)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -250,18 +253,39 @@ fun FollowersFollowingSheet(
                                 Text("@${p.username}", style = MaterialTheme.typography.bodySmall, color = SoftLavender)
                             }
                             if (p.userId != currentUid) {
-                                Surface(
-                                    onClick = { onToggleFollow(p.userId) },
-                                    shape = RoundedCornerShape(50),
-                                    color = if (isFollowing) ElevatedGlass else ElectricPurple,
-                                    border = BorderStroke(1.dp, if (isFollowing) GlassBorder else ElectricPurpleBright)
-                                ) {
-                                    Text(
-                                        if (isFollowing) "Following" else "Follow",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = TextPrimary,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                                    )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (onRemoveFollower != null) {
+                                        Surface(
+                                            onClick = { onRemoveFollower(p.userId) },
+                                            shape = RoundedCornerShape(50),
+                                            color = ElevatedGlass,
+                                            border = BorderStroke(1.dp, GlassBorder)
+                                        ) {
+                                            Text(
+                                                "Remove",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = CoralError,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        onClick = { onToggleFollow(p.userId) },
+                                        shape = RoundedCornerShape(50),
+                                        color = if (isFollowing || isRequested) ElevatedGlass else ElectricPurple,
+                                        border = BorderStroke(1.dp, if (isFollowing || isRequested) GlassBorder else ElectricPurpleBright)
+                                    ) {
+                                        Text(
+                                            when {
+                                                isFollowing -> "Following"
+                                                isRequested -> "Requested"
+                                                else -> "Follow"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextPrimary,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                        )
+                                    }
                                 }
                             }
                         }

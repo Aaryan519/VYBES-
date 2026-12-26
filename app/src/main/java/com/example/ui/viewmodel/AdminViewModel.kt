@@ -4,6 +4,9 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.firebase.AdminRepository
+import com.example.data.firebase.VybesBackendFallbackPolicy
+import com.example.data.firebase.VybesFunctionsContract.TeamMemberAction
+import com.example.data.firebase.VybesFunctionsRepository
 import com.example.data.model.AdminAuthSession
 import com.example.data.model.AdminDashboardStats
 import com.example.data.model.AdminInvite
@@ -40,7 +43,8 @@ import kotlinx.coroutines.launch
  */
 class AdminViewModel(
     private val adminRepo: AdminRepository,
-    private val socialVm: SocialViewModel
+    private val socialVm: SocialViewModel,
+    private val functionsRepo: VybesFunctionsRepository? = socialVm.functionsRepo
 ) : ViewModel() {
 
     private val _session = MutableStateFlow(AdminAuthSession())
@@ -48,6 +52,9 @@ class AdminViewModel(
 
     private val _verifying = MutableStateFlow(true)
     val verifying: StateFlow<Boolean> = _verifying.asStateFlow()
+
+    private val _busyAction = MutableStateFlow<String?>(null)
+    val busyAction: StateFlow<String?> = _busyAction.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -222,38 +229,138 @@ class AdminViewModel(
         _lastGeneratedInviteToken.value = null
     }
 
-    private inline fun runAdminAction(crossinline block: suspend (AdminRoleRecord) -> Result<String>) {
+    private fun beginBusyAction(label: String): Boolean {
+        if (_busyAction.value != null) return false
+        _busyAction.value = label
+        return true
+    }
+
+    private inline fun runAdminAction(
+        actionLabel: String = "Processing…",
+        crossinline block: suspend (AdminRoleRecord) -> Result<String>
+    ) {
         val actor = _session.value.roleRecord
         if (!_session.value.isAuthorized || actor == null) {
             showToast("Unauthorized: active admin role required.")
             return
         }
+        if (!beginBusyAction(actionLabel)) return
         viewModelScope.launch {
-            block(actor)
-                .onSuccess { msg -> showToast(msg) }
-                .onFailure { err -> showToast(err.localizedMessage ?: "Action failed") }
+            try {
+                block(actor)
+                    .onSuccess { msg -> showToast(msg) }
+                    .onFailure { err -> showToast(err.localizedMessage ?: "Action failed") }
+            } finally {
+                _busyAction.value = null
+            }
         }
     }
 
-    fun toggleUserSuspended(target: PublicProfile, suspend: Boolean) = runAdminAction { actor ->
+    /**
+     * Strictly server-backed Super Admin owner bootstrap.
+     * No client-side fallback exists — server `provisionSuperAdmin` is the sole authority.
+     */
+    fun provisionSuperAdmin() {
+        val repo = functionsRepo
+        if (repo == null) {
+            showToast("Cloud Functions client is not initialized.")
+            return
+        }
+        if (!beginBusyAction("Bootstrapping owner…")) return
+        viewModelScope.launch {
+            try {
+                repo.provisionSuperAdmin()
+                    .onSuccess { res ->
+                        showToast("Owner role provisioned (${res.vybesRole}). Refreshing credentials…")
+                        val verified = adminRepo.verifyAdminSession(forceRefreshToken = true)
+                        _session.value = verified
+                        cancelAdminObservers()
+                        if (verified.isAuthorized) {
+                            startAdminObservers(verified)
+                        }
+                    }
+                    .onFailure { err ->
+                        showToast(err.localizedMessage ?: "Owner bootstrap failed.")
+                    }
+            } finally {
+                _busyAction.value = null
+            }
+        }
+    }
+
+    /**
+     * Strictly server-backed one-time team invite acceptance.
+     * No client-side fallback exists — server `acceptTeamInvite` verifies token hash & email.
+     */
+    fun acceptTeamInvite(rawToken: String, onAccepted: () -> Unit = {}) {
+        val repo = functionsRepo
+        if (repo == null) {
+            showToast("Cloud Functions client is not initialized.")
+            return
+        }
+        val cleanToken = rawToken.trim()
+        if (cleanToken.isEmpty()) {
+            showToast("Enter your invitation token.")
+            return
+        }
+        if (!beginBusyAction("Verifying invite…")) return
+        viewModelScope.launch {
+            try {
+                repo.acceptTeamInvite(cleanToken)
+                    .onSuccess { res ->
+                        showToast("Invite accepted (${res.vybesRole}). Refreshing credentials…")
+                        val verified = adminRepo.verifyAdminSession(forceRefreshToken = true)
+                        _session.value = verified
+                        cancelAdminObservers()
+                        if (verified.isAuthorized) {
+                            startAdminObservers(verified)
+                        }
+                        onAccepted()
+                    }
+                    .onFailure { err ->
+                        showToast(err.localizedMessage ?: "Could not accept invitation.")
+                    }
+            } finally {
+                _busyAction.value = null
+            }
+        }
+    }
+
+    /**
+     * Strictly server-backed Storage media prefix deletion (`avatars|posts|reels|stories/{id}/`).
+     * Requires `moderate_content` permission and dedicated `vybes-kxzpmr-media` bucket on server.
+     */
+    fun deleteMediaPrefix(rawPrefix: String) = runAdminAction("Purging media prefix…") { actor ->
+        if (!actor.has(AdminPermission.MODERATE_CONTENT)) {
+            return@runAdminAction Result.failure(IllegalStateException("Missing moderate_content permission."))
+        }
+        val repo = functionsRepo
+            ?: return@runAdminAction Result.failure(IllegalStateException("Cloud Functions client is not initialized."))
+        val normalized = VybesBackendFallbackPolicy.normalizeMediaPrefix(rawPrefix)
+        repo.deleteMediaPrefix(normalized).map { res ->
+            "Purged ${res.deletedPrefix} from ${res.bucket}"
+        }
+    }
+
+    fun toggleUserSuspended(target: PublicProfile, suspend: Boolean) = runAdminAction("Updating user…") { actor ->
         adminRepo.suspendOrRestoreUser(actor, target, suspend).map {
             if (suspend) "Suspended @${target.username}" else "Restored @${target.username}"
         }
     }
 
-    fun deleteContent(collection: String, docId: String, reason: String) = runAdminAction { actor ->
+    fun deleteContent(collection: String, docId: String, reason: String) = runAdminAction("Removing content…") { actor ->
         adminRepo.deleteReportedContent(actor, collection, docId, reason).map {
             "Removed content from $collection"
         }
     }
 
-    fun updateReportStatus(reportId: String, status: String, note: String) = runAdminAction { actor ->
+    fun updateReportStatus(reportId: String, status: String, note: String) = runAdminAction("Updating report…") { actor ->
         adminRepo.updateReportStatus(actor, reportId, status, note).map {
             "Report marked $status"
         }
     }
 
-    fun updateSupportTicketStatus(ticketId: String, status: String, note: String) = runAdminAction { actor ->
+    fun updateSupportTicketStatus(ticketId: String, status: String, note: String) = runAdminAction("Updating ticket…") { actor ->
         adminRepo.updateSupportTicketStatus(actor, ticketId, status, note).map {
             "Ticket marked $status"
         }
@@ -267,38 +374,133 @@ class AdminViewModel(
         expiresHours: Int
     ) {
         val actor = _session.value.roleRecord
-        if (!_session.value.isAuthorized || actor == null) {
+        if (!_session.value.isAuthorized || actor == null || !actor.isSuperAdmin) {
             showToast("Unauthorized: active Super Admin role required.")
             return
         }
+        if (!beginBusyAction("Creating invite…")) return
         viewModelScope.launch {
-            adminRepo.createTeamInvite(actor, email, role, customRoleId, permissions, expiresHours)
-                .onSuccess { token ->
-                    _lastGeneratedInviteToken.value = email.trim().lowercase() to token
-                    showToast("One-time invite created for ${email.trim()}")
+            try {
+                val repo = functionsRepo
+                if (repo != null) {
+                    val fnRes = repo.createTeamInvite(email, role, customRoleId, permissions, expiresHours)
+                    if (fnRes.isSuccess) {
+                        val res = fnRes.getOrThrow()
+                        _lastGeneratedInviteToken.value = email.trim().lowercase() to res.token
+                        showToast("One-time invite created via Cloud Function for ${email.trim()}")
+                        return@launch
+                    }
+                    val err = fnRes.exceptionOrNull()!!
+                    if (!VybesBackendFallbackPolicy.shouldFallbackForUndeployedCallable(err)) {
+                        showToast(err.localizedMessage ?: "Failed to create invite")
+                        return@launch
+                    }
                 }
-                .onFailure { err -> showToast(err.localizedMessage ?: "Failed to create invite") }
+                adminRepo.createTeamInvite(actor, email, role, customRoleId, permissions, expiresHours)
+                    .onSuccess { token ->
+                        _lastGeneratedInviteToken.value = email.trim().lowercase() to token
+                        showToast("Invite saved in Firestore (Cloud Functions not deployed/configured yet).")
+                    }
+                    .onFailure { err -> showToast(err.localizedMessage ?: "Failed to create invite") }
+            } finally {
+                _busyAction.value = null
+            }
         }
     }
 
-    fun revokeInvite(inviteId: String, email: String) = runAdminAction { actor ->
-        adminRepo.revokeInvite(actor, inviteId, email).map { "Invite revoked for $email" }
+    fun revokeInvite(inviteId: String, email: String) = runAdminAction("Revoking invite…") { actor ->
+        if (!actor.isSuperAdmin) {
+            return@runAdminAction Result.failure(IllegalStateException("Only the Super Admin can revoke invitations."))
+        }
+        val repo = functionsRepo
+        if (repo != null) {
+            val fnRes = repo.revokeTeamInvite(inviteId)
+            if (fnRes.isSuccess) {
+                return@runAdminAction Result.success("Invite revoked for $email")
+            }
+            val err = fnRes.exceptionOrNull()!!
+            if (!VybesBackendFallbackPolicy.shouldFallbackForUndeployedCallable(err)) {
+                return@runAdminAction Result.failure(err)
+            }
+        }
+        adminRepo.revokeInvite(actor, inviteId, email).map {
+            "Invite revoked in Firestore for $email (Cloud Functions not deployed/configured yet)."
+        }
     }
 
     fun updateTeamMember(
         target: AdminRoleRecord,
         newRole: String,
         newPermissions: List<String>,
-        newStatus: String
-    ) = runAdminAction { actor ->
+        newStatus: String,
+        revokeSharedAuthSessions: Boolean = false
+    ) = runAdminAction("Updating member…") { actor ->
+        if (!actor.isSuperAdmin) {
+            return@runAdminAction Result.failure(IllegalStateException("Only the Super Admin can manage team members."))
+        }
+        val repo = functionsRepo
+        if (repo != null) {
+            val actions = VybesBackendFallbackPolicy.planTeamMemberActions(
+                currentRole = target.role,
+                currentPermissions = target.permissions,
+                currentStatus = target.status,
+                newRole = newRole,
+                newPermissions = newPermissions,
+                newStatus = newStatus
+            )
+            var revokedSessions = false
+            for (action in actions) {
+                val res = repo.manageTeamMember(
+                    targetUid = target.userId,
+                    action = action,
+                    role = if (action == TeamMemberAction.UPDATE) newRole else null,
+                    permissions = if (action == TeamMemberAction.UPDATE) newPermissions else null,
+                    revokeSharedAuthSessions = if (action == TeamMemberAction.SUSPEND) revokeSharedAuthSessions else false
+                )
+                if (res.isFailure) {
+                    val err = res.exceptionOrNull()!!
+                    if (action == actions.first() && VybesBackendFallbackPolicy.shouldFallbackForUndeployedCallable(err)) {
+                        return@runAdminAction adminRepo.updateTeamMember(actor, target, newRole, newPermissions, newStatus).map {
+                            "Updated ${target.email.ifBlank { target.displayName }} in Firestore (Cloud Functions not deployed/configured yet)."
+                        }
+                    }
+                    return@runAdminAction Result.failure(err)
+                }
+                if (res.getOrThrow().sharedAuthSessionsRevoked) revokedSessions = true
+            }
+            val suffix = if (revokedSessions) " (shared Auth sessions revoked)" else ""
+            return@runAdminAction Result.success("Updated ${target.email.ifBlank { target.displayName }}$suffix")
+        }
         adminRepo.updateTeamMember(actor, target, newRole, newPermissions, newStatus).map {
-            "Updated ${target.email.ifBlank { target.displayName }}"
+            "Updated ${target.email.ifBlank { target.displayName }} in Firestore (Cloud Functions not configured yet)."
         }
     }
 
-    fun removeTeamMember(target: AdminRoleRecord) = runAdminAction { actor ->
+    fun removeTeamMember(
+        target: AdminRoleRecord,
+        revokeSharedAuthSessions: Boolean = false
+    ) = runAdminAction("Removing member…") { actor ->
+        if (!actor.isSuperAdmin) {
+            return@runAdminAction Result.failure(IllegalStateException("Only the Super Admin can remove team members."))
+        }
+        val repo = functionsRepo
+        if (repo != null) {
+            val fnRes = repo.manageTeamMember(
+                targetUid = target.userId,
+                action = TeamMemberAction.REMOVE,
+                revokeSharedAuthSessions = revokeSharedAuthSessions
+            )
+            if (fnRes.isSuccess) {
+                val suffix = if (fnRes.getOrThrow().sharedAuthSessionsRevoked) " (shared Auth sessions revoked)" else ""
+                return@runAdminAction Result.success("Removed ${target.email.ifBlank { target.displayName }} from team$suffix")
+            }
+            val err = fnRes.exceptionOrNull()!!
+            if (!VybesBackendFallbackPolicy.shouldFallbackForUndeployedCallable(err)) {
+                return@runAdminAction Result.failure(err)
+            }
+        }
         adminRepo.removeTeamMember(actor, target).map {
-            "Removed ${target.email.ifBlank { target.displayName }} from team"
+            "Removed ${target.email.ifBlank { target.displayName }} from Firestore (Cloud Functions not deployed/configured yet)."
         }
     }
 

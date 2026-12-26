@@ -41,3 +41,30 @@
 # Media3 / ExoPlayer
 -keepclassmembers class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
+
+# LiveKit Android SDK (2.32.0) & prefixed WebRTC
+# Note: livekit-ffi-android-0.13.2.aar ships an empty consumer proguard.txt and
+# android-prefixed-150.7871.10.aar ships none. Keep rules below mirror verified
+# consumer rules from livekit-android-2.32.0.aar; isMinifyEnabled stays false
+# in app/build.gradle.kts until a signed release build is verified on physical devices.
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
+}
+-keepclasseswithmembers class kotlinx.serialization.json.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class io.livekit.android.**$$serializer { *; }
+-keepclasseswithmembers class io.livekit.android.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keepclasseswithmembernames,includedescriptorclasses class livekit.org.webrtc.** {
+    native <methods>;
+}
+-keepclasseswithmembers,includedescriptorclasses class * {
+    @livekit.**.CalledByNative <methods>;
+}
+-keepclasseswithmembers,includedescriptorclasses class * {
+    @livekit.**.CalledByNativeUnchecked <methods>;
+}
+-keep class android.gov.nist.javax.sdp.parser.*Parser { *; }
+-keep class android.gov.nist.javax.sdp.parser.ParserFactory { *; }

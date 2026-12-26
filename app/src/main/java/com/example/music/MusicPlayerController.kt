@@ -53,6 +53,8 @@ class MusicPlayerController private constructor(context: Context) {
 
     private var onTrackPlayedCallback: ((VybesTrack) -> Unit)? = null
     private var lastReportedTrackId: String? = null
+    private var activeMetadataTrackId: String? = null
+    var onStartExternalPause: (() -> Unit)? = null
 
     private val pendingQueue = mutableListOf<VybesTrack>()
     private var pendingStartIndex = -1
@@ -147,9 +149,12 @@ class MusicPlayerController private constructor(context: Context) {
     }
 
     private fun resolveDurationMs(): Long {
-        val playerDur = mediaController?.duration ?: 0L
-        if (playerDur > 0L && playerDur != androidx.media3.common.C.TIME_UNSET) return playerDur
-        return _state.value.currentTrack?.durationMs ?: 0L
+        val controller = mediaController
+        val activeTrack = _state.value.currentTrack
+        val playerDur = controller?.duration ?: 0L
+        val mediaIdMatches = activeTrack == null || controller?.currentMediaItem?.mediaId == activeTrack.trackId
+        if (mediaIdMatches && playerDur > 0L && playerDur != androidx.media3.common.C.TIME_UNSET) return playerDur
+        return activeTrack?.durationMs ?: 0L
     }
 
     private fun syncStateFromPlayer() {
@@ -166,10 +171,16 @@ class MusicPlayerController private constructor(context: Context) {
 
     private fun syncCurrentIndexAndMetadata() {
         val controller = mediaController ?: return
-        val idx = controller.currentMediaItemIndex
         val q = _state.value.queue
+        val mediaId = controller.currentMediaItem?.mediaId
+        val idx = if (!mediaId.isNullOrBlank()) {
+            q.indexOfFirst { it.trackId == mediaId }.takeIf { it >= 0 } ?: controller.currentMediaItemIndex
+        } else {
+            controller.currentMediaItemIndex
+        }
         if (idx in q.indices) {
             val track = q[idx]
+            if (mediaId != null && mediaId != track.trackId) return
             _state.update {
                 it.copy(
                     currentIndex = idx,
@@ -178,11 +189,14 @@ class MusicPlayerController private constructor(context: Context) {
                     errorMessage = null
                 )
             }
-            onTrackBecameActive(track)
+            if (activeMetadataTrackId != track.trackId) {
+                onTrackBecameActive(track)
+            }
         }
     }
 
     private fun onTrackBecameActive(track: VybesTrack) {
+        activeMetadataTrackId = track.trackId
         if (lastReportedTrackId != track.trackId) {
             lastReportedTrackId = track.trackId
             onTrackPlayedCallback?.invoke(track)
@@ -217,7 +231,9 @@ class MusicPlayerController private constructor(context: Context) {
     }
 
     fun playTrack(track: VybesTrack, queue: List<VybesTrack> = listOf(track)) {
-        val finalQueue = if (queue.any { it.trackId == track.trackId }) queue else listOf(track) + queue
+        onStartExternalPause?.invoke()
+        val dedupedQueue = queue.distinctBy { it.trackId }
+        val finalQueue = if (dedupedQueue.any { it.trackId == track.trackId }) dedupedQueue else listOf(track) + dedupedQueue
         val index = finalQueue.indexOfFirst { it.trackId == track.trackId }.coerceAtLeast(0)
         _state.update {
             it.copy(
@@ -319,8 +335,11 @@ class MusicPlayerController private constructor(context: Context) {
     fun togglePlayPause() {
         val controller = mediaController ?: return
         if (controller.isPlaying) {
+            com.example.call.VybesCallRuntime.onUserManualPauseSocial()
             controller.pause()
         } else {
+            if (com.example.call.VybesCallRuntime.isCallAudioActive()) return
+            onStartExternalPause?.invoke()
             if (controller.playbackState == Player.STATE_ENDED) {
                 controller.seekTo(0L)
             }
@@ -329,6 +348,22 @@ class MusicPlayerController private constructor(context: Context) {
             } else {
                 controller.play()
             }
+        }
+    }
+
+    fun pauseForExternalCall() {
+        val controller = mediaController ?: return
+        if (controller.isPlaying) {
+            controller.pause()
+        }
+    }
+
+    fun resumeAfterExternalCall() {
+        if (com.example.call.VybesCallRuntime.isCallAudioActive()) return
+        val controller = mediaController ?: return
+        if (_state.value.currentTrack != null && !controller.isPlaying) {
+            onStartExternalPause?.invoke()
+            controller.play()
         }
     }
 

@@ -43,7 +43,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.model.NotificationItem
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ElectricPurpleBright
 import com.example.ui.theme.GlassBorder
@@ -63,6 +65,7 @@ import com.example.util.MediaUtils
 fun NotificationsScreen(
     socialVm: SocialViewModel,
     onOpenSettings: () -> Unit = {},
+    onOpenNotification: (NotificationItem) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -143,9 +146,17 @@ fun NotificationsScreen(
                         else -> Icons.Rounded.Notifications to SoftLavender
                     }
                     LiquidGlassCard(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("notification_item_${item.id}"),
                         shape = RoundedCornerShape(16.dp),
-                        borderColor = if (!item.readFlag) ElectricPurpleBright else GlassBorder
+                        borderColor = if (!item.readFlag) ElectricPurpleBright else GlassBorder,
+                        onClick = {
+                            if (!item.readFlag) {
+                                socialVm.markNotificationRead(item.id)
+                            }
+                            onOpenNotification(item)
+                        }
                     ) {
                         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             VybesAvatar(item.senderAvatarUrl, item.senderName, size = 42.dp, showRing = !item.readFlag)

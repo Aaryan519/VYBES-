@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -88,11 +89,12 @@ fun AdminTeamSection(
     customRoles: List<CustomRoleDefinition>,
     invites: List<AdminInvite>,
     generatedInviteToken: Pair<String, String>?,
+    isBusy: Boolean = false,
     onClearInviteToken: () -> Unit,
     onCreateInvite: (email: String, role: String, customRoleId: String, perms: List<String>, expiresHours: Int) -> Unit,
     onRevokeInvite: (inviteId: String, email: String) -> Unit,
-    onUpdateMember: (target: AdminRoleRecord, newRole: String, newPerms: List<String>, newStatus: String) -> Unit,
-    onRemoveMember: (target: AdminRoleRecord) -> Unit,
+    onUpdateMember: (target: AdminRoleRecord, newRole: String, newPerms: List<String>, newStatus: String, revokeSharedAuthSessions: Boolean) -> Unit,
+    onRemoveMember: (target: AdminRoleRecord, revokeSharedAuthSessions: Boolean) -> Unit,
     onCreateCustomRole: (name: String, desc: String, perms: List<String>) -> Unit,
     onCopyToast: (String) -> Unit
 ) {
@@ -100,6 +102,7 @@ fun AdminTeamSection(
     var showInviteDialog by remember { mutableStateOf(false) }
     var showCustomRoleDialog by remember { mutableStateOf(false) }
     var editingMember by remember { mutableStateOf<AdminRoleRecord?>(null) }
+    var removingMember by remember { mutableStateOf<AdminRoleRecord?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -111,6 +114,7 @@ fun AdminTeamSection(
                 if (session.isSuperAdmin) {
                     Button(
                         onClick = { showInviteDialog = true },
+                        enabled = !isBusy,
                         colors = ButtonDefaults.buttonColors(containerColor = ElectricPurple),
                         modifier = Modifier.weight(1f).height(48.dp).testTag("admin_invite_member_btn")
                     ) {
@@ -122,6 +126,7 @@ fun AdminTeamSection(
                 if (session.can(AdminPermission.MANAGE_ROLES)) {
                     OutlinedButton(
                         onClick = { showCustomRoleDialog = true },
+                        enabled = !isBusy,
                         border = BorderStroke(1.dp, GlassBorder),
                         modifier = Modifier.weight(1f).height(48.dp).testTag("admin_create_role_btn")
                     ) {
@@ -175,10 +180,10 @@ fun AdminTeamSection(
                         }
                     }
                     if (session.isSuperAdmin && !m.isSuperAdmin) {
-                        IconButton(onClick = { editingMember = m }) {
+                        IconButton(enabled = !isBusy, onClick = { editingMember = m }) {
                             Icon(Icons.Rounded.Edit, "Edit team member", tint = SoftLavender)
                         }
-                        IconButton(onClick = { onRemoveMember(m) }) {
+                        IconButton(enabled = !isBusy, onClick = { removingMember = m }) {
                             Icon(Icons.Rounded.DeleteOutline, "Remove team member", tint = CoralError)
                         }
                     }
@@ -219,7 +224,7 @@ fun AdminTeamSection(
                         )
                     }
                     if (session.isSuperAdmin && inv.status == "PENDING" && !expired) {
-                        TextButton(onClick = { onRevokeInvite(inv.id, inv.email) }) {
+                        TextButton(enabled = !isBusy, onClick = { onRevokeInvite(inv.id, inv.email) }) {
                             Text("Revoke", color = CoralError)
                         }
                     }
@@ -252,11 +257,58 @@ fun AdminTeamSection(
     editingMember?.let { member ->
         EditMemberDialog(
             member = member,
-            onSave = { role, perms, status ->
-                onUpdateMember(member, role, perms, status)
+            isBusy = isBusy,
+            onSave = { role, perms, status, revokeSessions ->
+                onUpdateMember(member, role, perms, status, revokeSessions)
                 editingMember = null
             },
             onDismiss = { editingMember = null }
+        )
+    }
+
+    removingMember?.let { member ->
+        var revokeSharedSessions by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) removingMember = null },
+            containerColor = ObsidianSurface,
+            title = { Text("Remove ${member.email.ifBlank { member.displayName }}?", color = CoralError) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Removes their VYBES admin role and clears VYBES-namespaced custom claims. Sibling app claims and login sessions remain untouched unless you opt in below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Checkbox(
+                            checked = revokeSharedSessions,
+                            onCheckedChange = { revokeSharedSessions = it },
+                            modifier = Modifier.testTag("admin_remove_revoke_sessions_checkbox")
+                        )
+                        Text(
+                            "Also revoke shared Firebase login sessions across connected apps",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (revokeSharedSessions) CoralError else TextSecondary
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy,
+                    onClick = {
+                        onRemoveMember(member, revokeSharedSessions)
+                        removingMember = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CoralError),
+                    modifier = Modifier.testTag("admin_remove_member_confirm_btn")
+                ) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(enabled = !isBusy, onClick = { removingMember = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
         )
     }
 }
@@ -385,16 +437,18 @@ private fun CustomRoleDialog(
 @Composable
 private fun EditMemberDialog(
     member: AdminRoleRecord,
-    onSave: (String, List<String>, String) -> Unit,
+    isBusy: Boolean,
+    onSave: (String, List<String>, String, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val roles = AdminRole.entries.filter { it != AdminRole.SUPER_ADMIN }
     var role by remember { mutableStateOf(member.role) }
     var status by remember { mutableStateOf(member.status) }
+    var revokeSharedSessions by remember { mutableStateOf(false) }
     val perms = remember { mutableStateListOf<String>().apply { addAll(member.effectivePermissions().map { it.key }) } }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isBusy) onDismiss() },
         containerColor = ObsidianSurface,
         title = { Text("Edit Team Member", color = TextPrimary) },
         text = {
@@ -417,9 +471,26 @@ private fun EditMemberDialog(
                     listOf("ACTIVE", "SUSPENDED").forEach { st ->
                         FilterChip(
                             selected = status == st,
-                            onClick = { status = st },
+                            onClick = {
+                                status = st
+                                if (st != "SUSPENDED") revokeSharedSessions = false
+                            },
                             label = { Text(st) },
                             modifier = Modifier.height(48.dp)
+                        )
+                    }
+                }
+                if (status == "SUSPENDED") {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Checkbox(
+                            checked = revokeSharedSessions,
+                            onCheckedChange = { revokeSharedSessions = it },
+                            modifier = Modifier.testTag("admin_suspend_revoke_sessions_checkbox")
+                        )
+                        Text(
+                            "Also revoke shared Firebase login sessions across connected apps",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (revokeSharedSessions) CoralError else TextSecondary
                         )
                     }
                 }
@@ -437,11 +508,15 @@ private fun EditMemberDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(role, perms.toList(), status) }, colors = ButtonDefaults.buttonColors(containerColor = ElectricPurple)) {
+            Button(
+                enabled = !isBusy,
+                onClick = { onSave(role, perms.toList(), status, revokeSharedSessions) },
+                colors = ButtonDefaults.buttonColors(containerColor = ElectricPurple)
+            ) {
                 Text("Save")
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) } }
+        dismissButton = { TextButton(enabled = !isBusy, onClick = onDismiss) { Text("Cancel", color = TextSecondary) } }
     )
 }
 

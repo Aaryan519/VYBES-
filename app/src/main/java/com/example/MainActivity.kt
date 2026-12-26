@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -32,6 +33,7 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.firebase.VybesFunctionsRepository
 import com.example.data.firebase.VybesRepository
 import com.example.data.firebase.attemptAutoSignIn
 import com.example.data.firebase.signOutUser
@@ -44,6 +46,8 @@ import com.example.ui.theme.MidnightBlack
 import com.example.ui.theme.VybesTheme
 import com.example.ui.viewmodel.MusicDiscoveryViewModel
 import com.example.ui.viewmodel.SocialViewModel
+import com.example.util.VybesDeepLink
+import com.example.util.VybesDeepLinks
 import com.example.util.VybesFcmTokenManager
 import com.example.util.VybesNotificationChannels
 import com.google.firebase.Firebase
@@ -52,7 +56,21 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.launch
 
+data class NotificationDeepLink(
+    val type: String,
+    val refId: String,
+    val eventId: Long = System.nanoTime()
+)
+
+data class AppLinkEvent(
+    val link: VybesDeepLink,
+    val eventId: Long = System.nanoTime()
+)
+
 class MainActivity : ComponentActivity() {
+    private val pendingNotificationLink = mutableStateOf<NotificationDeepLink?>(null)
+    private val pendingAppLink = mutableStateOf<AppLinkEvent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb()),
@@ -60,18 +78,58 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         VybesNotificationChannels.ensureCreated(this)
+        extractNotificationDeepLink(intent)
+        extractAppDeepLink(intent)
         setContent {
             VybesTheme {
-                VybesRoot()
+                VybesRoot(
+                    pendingNotificationLink = pendingNotificationLink.value,
+                    onNotificationLinkConsumed = { pendingNotificationLink.value = null },
+                    pendingAppLink = pendingAppLink.value,
+                    onAppLinkConsumed = { pendingAppLink.value = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractNotificationDeepLink(intent)
+        extractAppDeepLink(intent)
+    }
+
+    private fun extractNotificationDeepLink(intent: Intent?) {
+        val type = intent?.getStringExtra("vybes_notification_type")?.trim()?.uppercase().orEmpty()
+        if (type.isBlank()) return
+        val refId = intent?.getStringExtra("vybes_notification_ref_id").orEmpty()
+        pendingNotificationLink.value = NotificationDeepLink(type = type, refId = refId)
+        intent?.removeExtra("vybes_notification_type")
+        intent?.removeExtra("vybes_notification_ref_id")
+    }
+
+    private fun extractAppDeepLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val raw = intent.dataString ?: return
+        val configuredHost = runCatching { getString(R.string.vybes_app_link_host) }.getOrNull().orEmpty()
+        val hosts = buildSet {
+            if (configuredHost.isNotBlank()) add(configuredHost.lowercase())
+        }
+        val parsed = VybesDeepLinks.parse(raw, hosts) ?: return
+        pendingAppLink.value = AppLinkEvent(parsed)
+        intent.data = null
     }
 }
 
 private enum class ProfileGateState { LOADING, NEEDS_SETUP, READY }
 
 @Composable
-private fun VybesRoot() {
+private fun VybesRoot(
+    pendingNotificationLink: NotificationDeepLink? = null,
+    onNotificationLinkConsumed: () -> Unit = {},
+    pendingAppLink: AppLinkEvent? = null,
+    onAppLinkConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
@@ -168,7 +226,8 @@ private fun VybesRoot() {
                                 val app = checkNotNull(this[APPLICATION_KEY])
                                 val dbId = app.getString(R.string.firestore_database_id)
                                 val userDb = FirebaseFirestore.getInstance(dbId)
-                                SocialViewModel(VybesRepository(userDb), uid)
+                                val functionsRepo = VybesFunctionsRepository(app)
+                                SocialViewModel(VybesRepository(userDb), uid, functionsRepo)
                             }
                         }
                     )
@@ -184,6 +243,10 @@ private fun VybesRoot() {
                         socialVm = socialVm,
                         musicVm = musicVm,
                         playerController = playerController,
+                        pendingNotificationLink = pendingNotificationLink,
+                        onNotificationLinkConsumed = onNotificationLinkConsumed,
+                        pendingAppLink = pendingAppLink,
+                        onAppLinkConsumed = onAppLinkConsumed,
                         onSignedOut = { currentUser = null }
                     )
                 }

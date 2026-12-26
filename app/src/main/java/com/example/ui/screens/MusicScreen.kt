@@ -78,6 +78,7 @@ import com.example.R
 import com.example.data.model.MusicPlayerState
 import com.example.data.model.Playlist
 import com.example.data.model.VybesTrack
+import com.example.ui.components.MusicTasteProfileCard
 import com.example.ui.components.vybesTextFieldColors
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ElectricPurpleBright
@@ -118,6 +119,7 @@ fun MusicScreen(
     val recentlyPlayed by socialVm.recentlyPlayed.collectAsState()
     val downloads by socialVm.downloads.collectAsState()
     val playlists by socialVm.playlists.collectAsState()
+    val musicTasteState by socialVm.musicTasteState.collectAsState()
 
     var sectionTab by remember { mutableIntStateOf(0) } // 0 = Discover, 1 = Library
     var libraryFilter by remember { mutableStateOf("Liked") }
@@ -412,6 +414,14 @@ fun MusicScreen(
                                     onPlayTrack = { onPlayTrack(it, musicState.newReleases) }
                                 )
                             }
+                        }
+
+                        // Server-backed Taste Profile Refresh (zero fake recommendations)
+                        item {
+                            MusicTasteProfileCard(
+                                state = musicTasteState,
+                                onRefresh = { socialVm.refreshMusicRecommendations() }
+                            )
                         }
 
                         // Made For You

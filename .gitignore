@@ -15,8 +15,13 @@
 .cxx
 local.properties
 .env
+.env.*
+!.env.example
 debug.keystore
 .android-preview/
 *-debug.log
 functions/node_modules/
 functions/lib/
+functions/.env
+functions/.env.*
+!functions/.env.example

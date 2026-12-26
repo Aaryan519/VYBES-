@@ -3,18 +3,32 @@ package com.example.ui.viewmodel
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.NotesRepository
+import com.example.data.firebase.VybesBackendError
+import com.example.data.firebase.VybesFunctionsContract.RefreshMusicRecommendationsResponse
+import com.example.data.firebase.VybesFunctionsRepository
+import com.example.data.firebase.VybesPaginationRepository
+import com.example.data.firebase.VybesPhase24Repository
 import com.example.data.firebase.VybesRepository
 import com.example.data.firebase.VybesSocialExtrasRepository
+import com.example.data.model.BroadcastChannel
+import com.example.data.model.ChannelMembershipIndex
 import com.example.data.model.ChatMessage
 import com.example.data.model.Comment
 import com.example.data.model.Conversation
+import com.example.data.model.FollowRequest
+import com.example.data.model.HomeFeedMode
 import com.example.data.model.LoginSession
+import com.example.data.model.NoteItem
 import com.example.data.model.NotificationItem
+import com.example.data.model.PaginationLogic
 import com.example.data.model.Playlist
 import com.example.data.model.Post
+import com.example.data.model.PostDraft
 import com.example.data.model.PublicProfile
 import com.example.data.model.Reel
 import com.example.data.model.SavedTrack
+import com.example.data.model.ScheduledPost
 import com.example.data.model.SearchHistoryItem
 import com.example.data.model.Story
 import com.example.data.model.StoryHighlight
@@ -24,6 +38,7 @@ import com.example.data.model.VybesTrack
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -31,19 +46,86 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+enum class MusicTasteErrorKind {
+    BACKEND_UNAVAILABLE,
+    PERMISSION_DENIED,
+    NETWORK_FAILURE,
+    UNAUTHENTICATED,
+    GENERIC
+}
+
+sealed interface MusicTasteUiState {
+    data object Idle : MusicTasteUiState
+    data object Loading : MusicTasteUiState
+    data class Success(val summary: RefreshMusicRecommendationsResponse) : MusicTasteUiState
+    data object PrivacyPaused : MusicTasteUiState
+    data class Error(val kind: MusicTasteErrorKind, val message: String) : MusicTasteUiState
+}
+
+/**
+ * Pure, unit-testable classifier mapping callable failures to clear Music UI states.
+ * Never swallows errors or turns failures into synthetic success states.
+ */
+fun classifyMusicTasteError(error: Throwable): Pair<MusicTasteErrorKind, String> = when (error) {
+    is VybesBackendError.NotConfigured ->
+        MusicTasteErrorKind.BACKEND_UNAVAILABLE to
+            "Cloud recommendations aren't configured yet. Your local music playback still works normally."
+    is VybesBackendError.FunctionNotFound ->
+        MusicTasteErrorKind.BACKEND_UNAVAILABLE to
+            "The recommendation service isn't available right now. Please try again later."
+    is VybesBackendError.PermissionDenied ->
+        MusicTasteErrorKind.PERMISSION_DENIED to
+            "You don't have permission to refresh recommendations for this account."
+    is VybesBackendError.Unauthenticated ->
+        MusicTasteErrorKind.UNAUTHENTICATED to
+            "Please sign in again to refresh your music taste profile."
+    is VybesBackendError.NetworkError, is VybesBackendError.Timeout ->
+        MusicTasteErrorKind.NETWORK_FAILURE to
+            "Network issue while reaching the recommendation service. Check your connection and retry."
+    else ->
+        MusicTasteErrorKind.GENERIC to
+            (error.localizedMessage?.takeIf { it.isNotBlank() }
+                ?: "Couldn't refresh music recommendations. Please try again.")
+}
+
 class SocialViewModel(
     val repository: VybesRepository,
-    val currentUserId: String
+    val currentUserId: String,
+    val functionsRepo: VybesFunctionsRepository? = null
 ) : ViewModel() {
 
     val extras: VybesSocialExtrasRepository = VybesSocialExtrasRepository(repository.firestoreInstance())
+    val notesRepo: NotesRepository = NotesRepository(repository.firestoreInstance(), repository)
+    val paginationRepo: VybesPaginationRepository = VybesPaginationRepository(repository.firestoreInstance())
+    val phase24: VybesPhase24Repository = VybesPhase24Repository(repository.firestoreInstance())
+
+    val pagination: FeedPaginationController by lazy {
+        FeedPaginationController(
+            paginationRepo = paginationRepo,
+            scope = viewModelScope,
+            currentUid = currentUserId,
+            followingIdsProvider = { followingIds.value },
+            blockedUidsProvider = { privateUser.value?.blockedUids.orEmpty().toSet() },
+            likedTrackIdsProvider = { likedTrackIds.value }
+        )
+    }
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    private val _tasteSummary = MutableStateFlow<RefreshMusicRecommendationsResponse?>(null)
+    val tasteSummary: StateFlow<RefreshMusicRecommendationsResponse?> = _tasteSummary.asStateFlow()
+
+    private val _isRefreshingTaste = MutableStateFlow(false)
+    val isRefreshingTaste: StateFlow<Boolean> = _isRefreshingTaste.asStateFlow()
+
+    private val _musicTasteState = MutableStateFlow<MusicTasteUiState>(MusicTasteUiState.Idle)
+    val musicTasteState: StateFlow<MusicTasteUiState> = _musicTasteState.asStateFlow()
 
     val privateUser: StateFlow<UserPrivate?> = repository.observePrivateUser(currentUserId)
         .safeCatch(null, "privateUser")
@@ -62,16 +144,43 @@ class SocialViewModel(
         .safeCatch(emptySet(), "followingIds")
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptySet())
 
-    val postsState: StateFlow<UiState<List<Post>>> = repository.observePosts(currentUserId)
-        .toUiState("posts")
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
-
-    val stories: StateFlow<List<Story>> = repository.observeActiveStories(currentUserId)
-        .safeCatch(emptyList(), "stories")
+    val incomingFollowRequests: StateFlow<List<FollowRequest>> = repository.observeIncomingFollowRequests(currentUserId)
+        .safeCatch(emptyList(), "incomingFollowRequests")
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
-    val reelsState: StateFlow<UiState<List<Reel>>> = repository.observeReels(currentUserId)
-        .toUiState("reels")
+    val outgoingFollowRequestIds: StateFlow<Set<String>> = repository.observeOutgoingFollowRequests(currentUserId)
+        .map { list -> list.map { it.targetId }.toSet() }
+        .safeCatch(emptySet(), "outgoingFollowRequestIds")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptySet())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val activeNotes: StateFlow<List<NoteItem>> = followingIds
+        .flatMapLatest { fIds ->
+            notesRepo.observeActiveNotes(currentUserId, fIds)
+                .safeCatch(emptyList(), "activeNotes")
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val postsState: StateFlow<UiState<List<Post>>> = followingIds
+        .flatMapLatest { fIds ->
+            repository.observePosts(currentUserId, fIds).toUiState("posts")
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val stories: StateFlow<List<Story>> = followingIds
+        .flatMapLatest { fIds ->
+            repository.observeActiveStories(currentUserId, fIds)
+                .safeCatch(emptyList(), "stories")
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val reelsState: StateFlow<UiState<List<Reel>>> = followingIds
+        .flatMapLatest { fIds ->
+            repository.observeReels(currentUserId, fIds).toUiState("reels")
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
     val savedPostIds: StateFlow<Set<String>> = repository.observeSavedPosts(currentUserId)
@@ -85,7 +194,32 @@ class SocialViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptySet())
 
     val myHighlights: StateFlow<List<StoryHighlight>> = extras.observeHighlights(currentUserId)
+        .map { list -> list.sortedWith(compareBy<StoryHighlight> { it.sortOrder }.thenByDescending { it.createdAt?.toDate()?.time ?: 0L }) }
         .safeCatch(emptyList(), "myHighlights")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val myStoryArchive: StateFlow<List<Story>> = phase24.observeMyStoryArchive(currentUserId)
+        .safeCatch(emptyList(), "myStoryArchive")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val myDrafts: StateFlow<List<PostDraft>> = phase24.observeMyDrafts(currentUserId)
+        .safeCatch(emptyList(), "myDrafts")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val myScheduledPosts: StateFlow<List<ScheduledPost>> = phase24.observeMyScheduledPosts(currentUserId)
+        .safeCatch(emptyList(), "myScheduledPosts")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val publicChannels: StateFlow<List<BroadcastChannel>> = phase24.observePublicChannels()
+        .safeCatch(emptyList(), "publicChannels")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val myOwnedChannels: StateFlow<List<BroadcastChannel>> = phase24.observeMyOwnedChannels(currentUserId)
+        .safeCatch(emptyList(), "myOwnedChannels")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val myChannelMemberships: StateFlow<List<ChannelMembershipIndex>> = phase24.observeMyChannelMemberships(currentUserId)
+        .safeCatch(emptyList(), "myChannelMemberships")
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     val searchHistory: StateFlow<List<SearchHistoryItem>> = extras.observeSearchHistory(currentUserId)
@@ -177,6 +311,57 @@ class SocialViewModel(
         }
     }
 
+    /**
+     * Triggers the server-side `refreshMusicRecommendations` callable without fake success
+     * or silent local fallback. Surfaces honest error/not-configured messages to callers.
+     */
+    fun refreshMusicRecommendations(onResult: ((Result<RefreshMusicRecommendationsResponse>) -> Unit)? = null) {
+        val repo = functionsRepo
+        if (repo == null) {
+            val err = VybesBackendError.NotConfigured("Recommendation service is not configured.")
+            val (kind, msg) = classifyMusicTasteError(err)
+            _musicTasteState.value = MusicTasteUiState.Error(kind, msg)
+            showToast(msg)
+            onResult?.invoke(Result.failure(err))
+            return
+        }
+        if (_isRefreshingTaste.value) return
+        _isRefreshingTaste.value = true
+        _musicTasteState.value = MusicTasteUiState.Loading
+        viewModelScope.launch {
+            val res = repo.refreshMusicRecommendations()
+            _isRefreshingTaste.value = false
+            res.onSuccess { summary ->
+                when {
+                    !summary.ok -> {
+                        val err = VybesBackendError.InternalError("Server did not confirm taste refresh.")
+                        val (kind, msg) = classifyMusicTasteError(err)
+                        _musicTasteState.value = MusicTasteUiState.Error(kind, msg)
+                        showToast(msg)
+                        onResult?.invoke(Result.failure(err))
+                        return@launch
+                    }
+                    summary.skipped -> {
+                        _tasteSummary.value = summary
+                        _musicTasteState.value = MusicTasteUiState.PrivacyPaused
+                        showToast("Personalized recommendations are paused in your privacy settings.")
+                    }
+                    else -> {
+                        _tasteSummary.value = summary
+                        _musicTasteState.value = MusicTasteUiState.Success(summary)
+                        showToast("Music taste profile refreshed.")
+                    }
+                }
+                onResult?.invoke(res)
+            }.onFailure { err ->
+                val (kind, msg) = classifyMusicTasteError(err)
+                _musicTasteState.value = MusicTasteUiState.Error(kind, msg)
+                showToast(msg)
+                onResult?.invoke(res)
+            }
+        }
+    }
+
     fun toggleLikeTrack(track: VybesTrack) {
         val safeId = com.example.util.MediaUtils.sanitizeFirestoreId(track.trackId)
         val isLiked = likedTrackIds.value.contains(safeId)
@@ -189,10 +374,55 @@ class SocialViewModel(
 
     fun toggleFollow(targetUserId: String) {
         val currently = followingIds.value.contains(targetUserId)
+        val pending = outgoingFollowRequestIds.value.contains(targetUserId)
+        val targetPrivate = allProfiles.value.firstOrNull { it.userId == targetUserId }?.privateAccount ?: false
         viewModelScope.launch {
-            repository.toggleFollow(targetUserId, currentProfileFallback(), currently)
-                .onSuccess { showToast(if (currently) "Unfollowed" else "Following") }
-                .onFailure { showToast(it.localizedMessage ?: "Couldn't update follow") }
+            when {
+                currently -> {
+                    repository.toggleFollow(targetUserId, currentProfileFallback(), true, targetPrivate)
+                        .onSuccess { showToast("Unfollowed") }
+                        .onFailure { showToast(it.localizedMessage ?: "Couldn't unfollow") }
+                }
+                pending -> {
+                    repository.cancelFollowRequest(targetUserId)
+                        .onSuccess { showToast("Follow request cancelled") }
+                        .onFailure { showToast(it.localizedMessage ?: "Couldn't cancel request") }
+                }
+                targetPrivate -> {
+                    repository.sendFollowRequest(targetUserId, currentProfileFallback())
+                        .onSuccess { showToast("Follow request sent") }
+                        .onFailure { showToast(it.localizedMessage ?: "Couldn't send follow request") }
+                }
+                else -> {
+                    repository.toggleFollow(targetUserId, currentProfileFallback(), false, false)
+                        .onSuccess { showToast("Following") }
+                        .onFailure { showToast(it.localizedMessage ?: "Couldn't follow") }
+                }
+            }
+        }
+    }
+
+    fun acceptFollowRequest(request: FollowRequest) {
+        viewModelScope.launch {
+            repository.acceptFollowRequest(request, currentProfileFallback())
+                .onSuccess { showToast("Approved ${request.requesterName.ifBlank { "request" }}") }
+                .onFailure { showToast(it.localizedMessage ?: "Couldn't accept follow request") }
+        }
+    }
+
+    fun declineFollowRequest(request: FollowRequest) {
+        viewModelScope.launch {
+            repository.declineFollowRequest(request)
+                .onSuccess { showToast("Declined follow request") }
+                .onFailure { showToast(it.localizedMessage ?: "Couldn't decline follow request") }
+        }
+    }
+
+    fun removeFollower(followerUid: String) {
+        viewModelScope.launch {
+            repository.removeFollower(followerUid)
+                .onSuccess { showToast("Removed follower") }
+                .onFailure { showToast(it.localizedMessage ?: "Couldn't remove follower") }
         }
     }
 
@@ -213,28 +443,123 @@ class SocialViewModel(
 
     fun toggleReelLike(reel: Reel, currentlyLiked: Boolean) {
         viewModelScope.launch {
-            repository.toggleReelLike(reel, currentlyLiked)
+            repository.toggleReelLike(
+                reel = reel,
+                currentlyLiked = currentlyLiked,
+                myProfile = currentProfileFallback(),
+                blockedUids = privateUser.value?.blockedUids.orEmpty().toSet()
+            )
         }
     }
 
-    fun addPostComment(post: Post, text: String) {
+    fun addPostComment(post: Post, text: String, parentComment: Comment? = null) {
         viewModelScope.launch {
-            repository.addPostComment(post, currentProfileFallback(), text)
-                .onFailure { showToast(it.localizedMessage ?: "Comment failed") }
+            paginationRepo.addThreadedComment(
+                collectionName = "posts",
+                contentId = post.id,
+                contentAuthorId = post.authorId,
+                isPrivateContent = post.authorPrivate,
+                myProfile = currentProfileFallback(),
+                text = text,
+                parentComment = parentComment,
+                blockedUids = privateUser.value?.blockedUids.orEmpty().toSet()
+            ).onFailure { showToast(it.localizedMessage ?: "Comment failed") }
         }
     }
 
-    fun addReelComment(reel: Reel, text: String) {
+    fun addReelComment(reel: Reel, text: String, parentComment: Comment? = null) {
         viewModelScope.launch {
-            repository.addReelComment(reel, currentProfileFallback(), text)
-                .onFailure { showToast(it.localizedMessage ?: "Comment failed") }
+            paginationRepo.addThreadedComment(
+                collectionName = "reels",
+                contentId = reel.id,
+                contentAuthorId = reel.authorId,
+                isPrivateContent = reel.authorPrivate,
+                myProfile = currentProfileFallback(),
+                text = text,
+                parentComment = parentComment,
+                blockedUids = privateUser.value?.blockedUids.orEmpty().toSet()
+            ).onFailure { showToast(it.localizedMessage ?: "Comment failed") }
         }
+    }
+
+    fun toggleCommentLike(collectionName: String, contentId: String, comment: Comment) {
+        val currentlyLiked = comment.id in pagination.likedCommentIds.value
+        pagination.markCommentLikedLocal(comment.id, !currentlyLiked)
+        viewModelScope.launch {
+            paginationRepo.toggleCommentLike(collectionName, contentId, comment.id, currentlyLiked)
+                .onSuccess { nowLiked -> pagination.markCommentLikedLocal(comment.id, nowLiked) }
+                .onFailure {
+                    pagination.markCommentLikedLocal(comment.id, currentlyLiked)
+                    showToast(it.localizedMessage ?: "Couldn't update comment like")
+                }
+        }
+    }
+
+    fun deleteReelComment(reelId: String, commentId: String) {
+        viewModelScope.launch {
+            paginationRepo.deleteComment("reels", reelId, commentId)
+                .onSuccess { showToast("Comment deleted") }
+                .onFailure { showToast(it.localizedMessage ?: "Couldn't delete comment") }
+        }
+    }
+
+    fun toggleHideReelComment(reelId: String, comment: Comment) {
+        viewModelScope.launch {
+            paginationRepo.setCommentHidden("reels", reelId, comment.id, !comment.hidden)
+                .onFailure { showToast(it.localizedMessage ?: "Couldn't update comment") }
+        }
+    }
+
+    fun recordReelViewIfEligible(reel: Reel, elapsedPlaybackMs: Long) {
+        val already = pagination.recordedReelViewIds.value
+        if (!PaginationLogic.shouldRecordReelView(reel.id, elapsedPlaybackMs, already)) return
+        pagination.markReelViewRecorded(reel.id)
+        viewModelScope.launch {
+            paginationRepo.recordReelView(reel)
+        }
+    }
+
+    fun togglePinPost(post: Post) {
+        val profile = myProfile.value ?: return
+        viewModelScope.launch {
+            paginationRepo.togglePinPost(profile, post)
+                .onSuccess { updated ->
+                    val pinned = post.id in updated
+                    showToast(if (pinned) "Post pinned to profile" else "Post unpinned")
+                }
+                .onFailure { showToast(it.localizedMessage ?: "Couldn't update pinned post") }
+        }
+    }
+
+    fun updateCreatorCategory(category: String) {
+        viewModelScope.launch {
+            paginationRepo.updateCreatorCategory(category)
+                .onSuccess {
+                    showToast(if (category.isBlank()) "Category cleared" else "Category set to $category")
+                }
+                .onFailure { showToast(it.localizedMessage ?: "Couldn't update category") }
+        }
+    }
+
+    fun forwardMessage(original: ChatMessage, targetConversation: Conversation) {
+        viewModelScope.launch {
+            paginationRepo.forwardMessage(original, targetConversation, currentProfileFallback())
+                .onSuccess { showToast("Message forwarded") }
+                .onFailure { showToast(it.localizedMessage ?: "Couldn't forward message") }
+        }
+    }
+
+    fun setHomeFeedMode(mode: HomeFeedMode) {
+        pagination.setActiveHomeFeed(mode)
     }
 
     fun deletePost(postId: String) {
         viewModelScope.launch {
             repository.deletePost(postId)
-                .onSuccess { showToast("Post deleted") }
+                .onSuccess {
+                    pagination.patchLocalPostRemoved(postId)
+                    showToast("Post deleted")
+                }
                 .onFailure { showToast(it.localizedMessage ?: "Failed to delete post") }
         }
     }
@@ -257,6 +582,13 @@ class SocialViewModel(
             repository.updatePlaylistTracks(playlist.id, existing + track)
                 .onSuccess { showToast("Added to ${playlist.title}") }
                 .onFailure { showToast(it.localizedMessage ?: "Couldn't add to playlist") }
+        }
+    }
+
+    fun markNotificationRead(notificationId: String) {
+        if (notificationId.isBlank()) return
+        viewModelScope.launch {
+            repository.markNotificationRead(notificationId)
         }
     }
 

@@ -2,12 +2,16 @@
   "firestore": [
     {
       "database": "ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
-  "storage": {
-    "rules": "storage.rules"
-  },
+  "storage": [
+    {
+      "target": "vybes-media",
+      "rules": "storage.rules"
+    }
+  ],
   "functions": [
     {
       "source": "functions",
@@ -17,7 +21,10 @@
         ".git",
         "firebase-debug.log",
         "firebase-debug.*.log",
-        "*.test.js"
+        "*.test.js",
+        "src/**/*.test.ts",
+        ".env",
+        ".env.*"
       ],
       "predeploy": [
         "npm --prefix \"$RESOURCE_DIR\" run build"

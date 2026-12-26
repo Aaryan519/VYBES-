@@ -5,17 +5,24 @@ import * as crypto from "crypto";
 import {
   ALL_PERMISSIONS,
   ASSIGNABLE_ROLES,
+  DEFAULT_SUPER_ADMIN_EMAIL,
+  extractVybesAuthClaims,
   filterAllowedPermissions,
   isValidInviteAcceptance,
+  mergeVybesClaims,
+  normalizeInviteExpiresHours,
+  resolveVybesFirestoreDatabaseId,
+  stripVybesClaims,
+  VybesClaimsPatch,
 } from "./guards";
 
-const dbId = process.env.VYBES_FIRESTORE_DATABASE_ID || "ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854";
+const dbId = resolveVybesFirestoreDatabaseId(process.env);
 
 function getDb(): admin.firestore.Firestore {
   return getFirestore(admin.app(), dbId);
 }
 
-const SUPER_ADMIN_EMAIL = (process.env.VYBES_SUPER_ADMIN_EMAIL || "imaryan315@gmail.com").toLowerCase();
+const SUPER_ADMIN_EMAIL = (process.env.VYBES_SUPER_ADMIN_EMAIL || DEFAULT_SUPER_ADMIN_EMAIL).trim().toLowerCase();
 
 function sha256(val: string): string {
   return crypto.createHash("sha256").update(val).digest("hex");
@@ -43,6 +50,18 @@ async function writeAuditLog(
   });
 }
 
+/**
+ * Merges or strips ONLY VYBES-owned custom claims (`vybesSuperAdmin`, `vybesRole`,
+ * `vybesPermissions`) after reading existing claims from Firebase Auth so sibling
+ * apps' claims are never overwritten or erased.
+ */
+async function applyVybesClaims(uid: string, patch: VybesClaimsPatch | null): Promise<void> {
+  const userRecord = await admin.auth().getUser(uid);
+  const existing = (userRecord.customClaims || {}) as Record<string, unknown>;
+  const next = patch === null ? stripVybesClaims(existing) : mergeVybesClaims(existing, patch);
+  await admin.auth().setCustomUserClaims(uid, next);
+}
+
 function assertAuthorized(request: { auth?: { uid: string; token: Record<string, unknown> } }): {
   uid: string;
   email: string;
@@ -54,17 +73,42 @@ function assertAuthorized(request: { auth?: { uid: string; token: Record<string,
     throw new HttpsError("unauthenticated", "Authentication required.");
   }
   const token = request.auth.token || {};
-  const role = typeof token.role === "string" ? token.role : "";
-  const isSuperAdmin = token.superAdmin === true || role === "SUPER_ADMIN";
+  const claims = extractVybesAuthClaims(token);
   const email = typeof token.email === "string" ? token.email.toLowerCase() : "";
   const emailVerified = token.email_verified === true;
-  return { uid: request.auth.uid, email, emailVerified, role, isSuperAdmin };
+  return {
+    uid: request.auth.uid,
+    email,
+    emailVerified,
+    role: claims.vybesRole,
+    isSuperAdmin: claims.vybesSuperAdmin,
+  };
+}
+
+/**
+ * Verifies the caller has an active Super Admin status backed by both namespaced
+ * VYBES claims and non-suspended admin_roles/{uid} state (if the role doc exists).
+ */
+async function assertActiveSuperAdmin(
+  db: admin.firestore.Firestore,
+  request: { auth?: { uid: string; token: Record<string, unknown> } }
+) {
+  const actor = assertAuthorized(request);
+  if (!actor.isSuperAdmin) {
+    throw new HttpsError("permission-denied", "Only the VYBES Super Admin can perform this action.");
+  }
+  const roleSnap = await db.collection("admin_roles").doc(actor.uid).get();
+  if (roleSnap.exists && roleSnap.data()?.status !== "ACTIVE") {
+    throw new HttpsError("permission-denied", "VYBES Super Admin role document is not active.");
+  }
+  return actor;
 }
 
 /**
  * One-time trusted server provisioning for the primary Super Admin account.
  * Verifies verified Firebase Auth email + optional pinned UID env var, inside a
- * Firestore transaction to prevent TOCTOU race conditions.
+ * Firestore transaction to prevent TOCTOU race conditions, and merges strictly
+ * VYBES-namespaced custom claims without touching sibling app claims.
  */
 export const provisionSuperAdmin = onCall(async (request) => {
   const { uid, email, emailVerified } = assertAuthorized(request);
@@ -108,10 +152,10 @@ export const provisionSuperAdmin = onCall(async (request) => {
     );
   });
 
-  await admin.auth().setCustomUserClaims(uid, {
-    superAdmin: true,
-    role: "SUPER_ADMIN",
-    permissions: [...ALL_PERMISSIONS],
+  await applyVybesClaims(uid, {
+    vybesSuperAdmin: true,
+    vybesRole: "SUPER_ADMIN",
+    vybesPermissions: [...ALL_PERMISSIONS],
   });
 
   await writeAuditLog(
@@ -122,10 +166,10 @@ export const provisionSuperAdmin = onCall(async (request) => {
     "SUPER_ADMIN_PROVISIONED",
     "admin_roles",
     uid,
-    `Provisioned primary Super Admin for ${email}`
+    `Provisioned primary VYBES Super Admin for ${email} (namespaced claims merged)`
   );
 
-  return { ok: true, uid, role: "SUPER_ADMIN", database: dbId };
+  return { ok: true, uid, vybesRole: "SUPER_ADMIN", database: dbId };
 });
 
 /**
@@ -133,15 +177,19 @@ export const provisionSuperAdmin = onCall(async (request) => {
  * Plaintext token is returned ONLY once in this response; only SHA-256 hash is stored.
  */
 export const createTeamInvite = onCall(async (request) => {
-  const actor = assertAuthorized(request);
-  if (!actor.isSuperAdmin) {
-    throw new HttpsError("permission-denied", "Only the Super Admin can invite team members.");
-  }
+  const db = getDb();
+  const actor = await assertActiveSuperAdmin(db, request);
+
   const email = String(request.data?.email || "").trim().toLowerCase();
   const role = String(request.data?.role || "MODERATOR").trim().toUpperCase();
   const customRoleId = String(request.data?.customRoleId || "").trim().slice(0, 80);
   const permissions = filterAllowedPermissions(request.data?.permissions);
-  const expiresHours = Math.min(Math.max(Number(request.data?.expiresHours || 72), 1), 336);
+  const expiresCheck = normalizeInviteExpiresHours(request.data?.expiresHours);
+
+  if (!expiresCheck.ok) {
+    throw new HttpsError("invalid-argument", expiresCheck.reason);
+  }
+  const expiresHours = expiresCheck.hours;
 
   if (!email || !email.includes("@") || !email.includes(".")) {
     throw new HttpsError("invalid-argument", "A valid email address is required.");
@@ -154,7 +202,6 @@ export const createTeamInvite = onCall(async (request) => {
   const tokenHash = sha256(rawToken);
   const expiresAtMs = Date.now() + expiresHours * 3600 * 1000;
 
-  const db = getDb();
   const ref = await db.collection("admin_invites").add({
     email,
     role,
@@ -181,7 +228,7 @@ export const createTeamInvite = onCall(async (request) => {
     `Invited ${email} as ${role} (expires in ${expiresHours}h)`
   );
 
-  // Queue in-app + FCM notification if invited user already exists
+  // Queue in-app + FCM notification if invited user already exists in VYBES
   const usersSnap = await db.collection("users").where("email", "==", email).limit(1).get();
   if (!usersSnap.empty) {
     const invitedUid = usersSnap.docs[0].id;
@@ -201,8 +248,8 @@ export const createTeamInvite = onCall(async (request) => {
 });
 
 /**
- * Accepts a one-time invitation inside a Firestore transaction and sets custom claims.
- * Strictly requires email_verified === true to prevent unverified email takeover.
+ * Accepts a one-time invitation inside a Firestore transaction and merges strictly
+ * VYBES-namespaced custom claims. Requires email_verified === true.
  */
 export const acceptTeamInvite = onCall(async (request) => {
   const caller = assertAuthorized(request);
@@ -272,10 +319,10 @@ export const acceptTeamInvite = onCall(async (request) => {
     return { role: String(data.role), permissions: safePermissions };
   });
 
-  await admin.auth().setCustomUserClaims(caller.uid, {
-    superAdmin: false,
-    role: granted.role,
-    permissions: granted.permissions,
+  await applyVybesClaims(caller.uid, {
+    vybesSuperAdmin: false,
+    vybesRole: granted.role,
+    vybesPermissions: granted.permissions,
   });
 
   await writeAuditLog(
@@ -286,24 +333,22 @@ export const acceptTeamInvite = onCall(async (request) => {
     "TEAM_INVITE_ACCEPTED",
     "admin_roles",
     caller.uid,
-    `${caller.email} accepted invitation and received role ${granted.role}`
+    `${caller.email} accepted invitation and received VYBES role ${granted.role}`
   );
 
-  return { ok: true, role: granted.role, permissions: granted.permissions };
+  return { ok: true, vybesRole: granted.role, vybesPermissions: granted.permissions };
 });
 
 /**
  * Super Admin revokes a pending invitation.
  */
 export const revokeTeamInvite = onCall(async (request) => {
-  const actor = assertAuthorized(request);
-  if (!actor.isSuperAdmin) {
-    throw new HttpsError("permission-denied", "Only the Super Admin can revoke invitations.");
-  }
+  const db = getDb();
+  const actor = await assertActiveSuperAdmin(db, request);
+
   const inviteId = String(request.data?.inviteId || "").trim();
   if (!inviteId) throw new HttpsError("invalid-argument", "inviteId is required.");
 
-  const db = getDb();
   const ref = db.collection("admin_invites").doc(inviteId);
   const snap = await ref.get();
   if (!snap.exists) throw new HttpsError("not-found", "Invitation not found.");
@@ -330,19 +375,20 @@ export const revokeTeamInvite = onCall(async (request) => {
 
 /**
  * Super Admin updates, suspends, restores, or removes a team member.
- * Strictly forbids removing/demoting protectedOwner / SUPER_ADMIN and revokes
- * refresh tokens on SUSPEND/REMOVE so old custom claims cannot linger.
+ * Strictly forbids removing/demoting protectedOwner / SUPER_ADMIN.
+ * Strips ONLY VYBES-owned claims on SUSPEND/REMOVE so sibling apps' claims are preserved.
+ * Does NOT silently revoke shared Firebase Auth refresh tokens (which would log the
+ * user out of sibling apps); callers must pass `revokeSharedAuthSessions: true` explicitly.
  */
 export const manageTeamMember = onCall(async (request) => {
-  const actor = assertAuthorized(request);
-  if (!actor.isSuperAdmin) {
-    throw new HttpsError("permission-denied", "Only the Super Admin can manage team members.");
-  }
+  const db = getDb();
+  const actor = await assertActiveSuperAdmin(db, request);
+
   const targetUid = String(request.data?.targetUid || "").trim();
   const action = String(request.data?.action || "").trim().toUpperCase(); // UPDATE | SUSPEND | RESTORE | REMOVE
+  const revokeSharedAuthSessions = request.data?.revokeSharedAuthSessions === true;
   if (!targetUid) throw new HttpsError("invalid-argument", "targetUid is required.");
 
-  const db = getDb();
   const ref = db.collection("admin_roles").doc(targetUid);
   const snap = await ref.get();
   if (!snap.exists) throw new HttpsError("not-found", "Team member not found.");
@@ -352,21 +398,29 @@ export const manageTeamMember = onCall(async (request) => {
     throw new HttpsError("permission-denied", "The primary Super Admin cannot be removed, suspended, or demoted.");
   }
 
+  let sharedAuthSessionsRevoked = false;
+
   if (action === "REMOVE") {
     await ref.delete();
-    await admin.auth().setCustomUserClaims(targetUid, null);
-    await admin.auth().revokeRefreshTokens(targetUid);
+    await applyVybesClaims(targetUid, null);
+    if (revokeSharedAuthSessions) {
+      await admin.auth().revokeRefreshTokens(targetUid);
+      sharedAuthSessionsRevoked = true;
+    }
   } else if (action === "SUSPEND") {
     await ref.update({ status: "SUSPENDED", updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-    await admin.auth().setCustomUserClaims(targetUid, null);
-    await admin.auth().revokeRefreshTokens(targetUid);
+    await applyVybesClaims(targetUid, null);
+    if (revokeSharedAuthSessions) {
+      await admin.auth().revokeRefreshTokens(targetUid);
+      sharedAuthSessionsRevoked = true;
+    }
   } else if (action === "RESTORE") {
     const safePerms = filterAllowedPermissions(target.permissions);
     await ref.update({ status: "ACTIVE", updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-    await admin.auth().setCustomUserClaims(targetUid, {
-      superAdmin: false,
-      role: target.role,
-      permissions: safePerms,
+    await applyVybesClaims(targetUid, {
+      vybesSuperAdmin: false,
+      vybesRole: String(target.role),
+      vybesPermissions: safePerms,
     });
   } else if (action === "UPDATE") {
     const newRole = String(request.data?.role || target.role).toUpperCase();
@@ -382,10 +436,10 @@ export const manageTeamMember = onCall(async (request) => {
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
     if (target.status === "ACTIVE") {
-      await admin.auth().setCustomUserClaims(targetUid, {
-        superAdmin: false,
-        role: newRole,
-        permissions: newPermissions,
+      await applyVybesClaims(targetUid, {
+        vybesSuperAdmin: false,
+        vybesRole: newRole,
+        vybesPermissions: newPermissions,
       });
     }
   } else {
@@ -400,7 +454,7 @@ export const manageTeamMember = onCall(async (request) => {
     `TEAM_MEMBER_${action}`,
     "admin_roles",
     targetUid,
-    `${action} applied to ${target.email || targetUid}`
+    `${action} applied to ${target.email || targetUid} (vybesClaimsOnly=true, sharedAuthSessionsRevoked=${sharedAuthSessionsRevoked})`
   );
-  return { ok: true };
+  return { ok: true, sharedAuthSessionsRevoked };
 });

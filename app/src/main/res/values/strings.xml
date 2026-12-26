@@ -68,4 +68,58 @@
     <string name="vybes_music_notification_channel_desc">Media controls for background audio playback in VYBES Music</string>
     <string name="vybes_music_lyrics_unavailable">No lyrics found for this track.</string>
     <string name="vybes_music_video_local_unavailable">Video mode is available for streaming tracks.</string>
+
+    <!-- App Links / Deep Links (replace with verified production domain before setting autoVerify=true) -->
+    <string name="vybes_app_link_host">vybes.example.invalid</string>
+
+    <!-- Phase 3.3 Incoming Call Infrastructure -->
+    <string name="vybes_call_channel_incoming_audio">Incoming Audio Calls</string>
+    <string name="vybes_call_channel_incoming_audio_desc">High-priority ring alerts for incoming VYBES audio calls.</string>
+    <string name="vybes_call_channel_incoming_video">Incoming Video Calls</string>
+    <string name="vybes_call_channel_incoming_video_desc">High-priority ring alerts for incoming VYBES video calls.</string>
+    <string name="vybes_call_channel_ongoing">Ongoing Calls</string>
+    <string name="vybes_call_channel_ongoing_desc">Active VYBES call status and hang-up controls.</string>
+    <string name="vybes_call_channel_missed">Missed Calls</string>
+    <string name="vybes_call_channel_missed_desc">Alerts when you miss an incoming VYBES call.</string>
+    <string name="vybes_call_action_answer">Answer</string>
+    <string name="vybes_call_action_decline">Decline</string>
+    <string name="vybes_call_action_hangup">Hang up</string>
+    <string name="vybes_call_incoming_audio_text">Incoming audio call</string>
+    <string name="vybes_call_incoming_video_text">Incoming video call</string>
+    <string name="vybes_call_incoming_group_text">Incoming group call</string>
+    <string name="vybes_call_ongoing_text">Ongoing VYBES call</string>
+    <string name="vybes_call_missed_title">Missed call</string>
+    <string name="vybes_call_missed_audio_text">Missed audio call from %1$s</string>
+    <string name="vybes_call_missed_video_text">Missed video call from %1$s</string>
+    <string name="vybes_call_unknown_caller">VYBES User</string>
+
+    <!-- Phase 3.5 Voice & Video Calling UI -->
+    <string name="vybes_call_accept_audio_only">Join audio only</string>
+    <string name="vybes_call_accept_camera_off">Camera off</string>
+    <string name="vybes_call_calling_status">Calling…</string>
+    <string name="vybes_call_ringing_status">Ringing…</string>
+    <string name="vybes_call_connecting_status">Connecting…</string>
+    <string name="vybes_call_reconnecting_status">Reconnecting…</string>
+    <string name="vybes_call_connected_status">Connected</string>
+    <string name="vybes_call_cancel">Cancel</string>
+    <string name="vybes_call_end">End call</string>
+    <string name="vybes_call_leave">Leave</string>
+    <string name="vybes_call_end_for_all">End for all</string>
+    <string name="vybes_call_mute">Mute</string>
+    <string name="vybes_call_unmute">Unmute</string>
+    <string name="vybes_call_speaker">Speaker</string>
+    <string name="vybes_call_audio_route">Audio</string>
+    <string name="vybes_call_camera_on">Camera on</string>
+    <string name="vybes_call_camera_off">Camera off</string>
+    <string name="vybes_call_flip_camera">Flip</string>
+    <string name="vybes_call_minimize_pip">Minimize</string>
+    <string name="vybes_call_participants">People</string>
+    <string name="vybes_call_close">Close</string>
+    <string name="vybes_call_retry_video">Try video</string>
+    <string name="vybes_call_history_title">Call History</string>
+    <string name="vybes_call_history_empty_title">No calls yet</string>
+    <string name="vybes_call_history_empty_subtitle">Your incoming, outgoing, and missed audio or video calls appear here privately.</string>
+    <string name="vybes_call_permission_mic_needed">Microphone permission is required to speak on this call.</string>
+    <string name="vybes_call_permission_cam_needed">Camera permission is needed to share video. Continuing in audio-only mode.</string>
+    <string name="vybes_call_group_limit_note">Group calls support up to %1$d participants.</string>
 </resources>

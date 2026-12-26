@@ -1,112 +1,109 @@
-# VYBES Production Deployment Guide
+# VYBES Production Deployment & Shared-Project Isolation Guide
 
-This guide lists the **exact manual steps** required to deploy server-side services that cannot be provisioned from the AI Studio Android sandbox (which supports Cloud Firestore Enterprise and Google Sign-In only).
-
-> **Project ID:** `gen-lang-client-0495321550`  
+> **Firebase Project ID:** `gen-lang-client-0495321550` *(shared with 3 sibling apps)*  
+> **VYBES Application ID:** `com.aistudio.vybes.kxzpmr`  
 > **Named Firestore Database:** `ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854`  
+> **Sibling Apps (DO NOT modify):** `com.aistudio.betadrop.kxmpzq`, `com.aistudio.studenthub.kqzmx`, `com.aistudio.vybes.krmvpx`  
+> **Suggested Dedicated Storage Bucket:** `vybes-kxzpmr-media`  
+> **Suggested Dedicated Functions Codebase:** `vybes-kxzpmr`  
 > **Primary Super Admin Email:** `imaryan315@gmail.com`
 
 ---
 
-## 1. Authenticate Firebase CLI
+## 1. Authenticate & Audit Live Shared Resources First
 
-Run on your local machine (not inside the sandbox):
+Run locally (never inside the sandbox):
 
 ```bash
-npm install -g firebase-tools
 firebase login
 firebase use gen-lang-client-0495321550
+firebase functions:list --project gen-lang-client-0495321550
 ```
 
-> Confirm you are on the **Blaze (pay-as-you-go)** plan — required for Cloud Functions v2 and Cloud Storage default buckets.
+Before deploying anything, verify in Firebase Console:
+1. Whether Blaze billing is enabled.
+2. Whether any sibling app already deploys Cloud Functions under `codebase: "default"` or shares any of the 10 VYBES function names.
+3. Whether any sibling app stores files in the shared default Storage bucket (`gen-lang-client-0495321550.firebasestorage.app`).
 
 ---
 
-## 2. Deploy Firestore & Storage Rules
+## 2. Custom Claims Namespace (Hardened)
 
-1. In **Firebase Console → Storage → Get Started**, create the default Storage bucket (choose the same region as your Firestore database).
-2. Deploy rules:
+VYBES uses strictly namespaced Firebase Auth custom claims so sibling apps cannot collide with or elevate into VYBES admin access:
 
-```bash
-firebase deploy --only firestore:rules,storage
-```
+- `vybesSuperAdmin` (`boolean`)
+- `vybesRole` (`"SUPER_ADMIN" | "ADMIN" | "MODERATOR" | "MUSIC_MANAGER" | "SUPPORT" | "ANALYTICS" | "CUSTOM"`)
+- `vybesPermissions` (`string[]`)
 
-> `storage.rules` already targets the named Enterprise database `ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854` for private DM media checks.
-
----
-
-## 3. Build & Deploy Cloud Functions (Node.js 20 TypeScript)
-
-```bash
-cd functions
-npm install
-npm run build
-cd ..
-firebase deploy --only functions
-```
-
-Exported functions:
-- `provisionSuperAdmin` — transactional one-time owner bootstrap (verifies `email_verified`, email match, and optional `VYBES_SUPER_ADMIN_UID`)
-- `createTeamInvite` — Super Admin only; stores SHA-256 hash only; returns token once
-- `acceptTeamInvite` — requires `email_verified === true`; transactional one-time redemption; sets custom claims
-- `revokeTeamInvite` — Super Admin only; revokes `PENDING` invites
-- `manageTeamMember` — Super Admin only; locks `protectedOwner` / `SUPER_ADMIN`; revokes refresh tokens on `SUSPEND` / `REMOVE`
-- `onNotificationCreated` — FCM push delivery respecting per-category user preferences (`notifyLikes`, `notifyComments`, `notifyMessages`, `notifyFollows`, `notifyMentions`, `notifyStories`, `notifyReels`, `notifyRequests`); always delivers `SECURITY` & `TEAM_INVITE`
-- `onAnnouncementCreated` — broadcasts active announcements to `vybes_announcements` / `vybes_admins` FCM topics
-- `deleteAccountCascade` — releases username reservation, deletes owned posts/reels/stories/highlights/playlists/follows in <=400-doc batches, recursively deletes `users/{uid}`, removes Storage prefixes best-effort, deletes Auth account
-- `refreshMusicRecommendations` — server-side taste aggregation honoring `music_prefs/privacy`
-- `deleteMediaPrefix` — Admin/Moderator Storage cleanup with immutable audit log entry
-
-### Optional Environment Variable (Recommended)
-
-Before calling `provisionSuperAdmin`, pin the verified UID of `imaryan315@gmail.com` (copy from **Firebase Console → Authentication → Users**):
-
-```bash
-firebase functions:secrets:set VYBES_SUPER_ADMIN_UID
-```
-
-Or configure `VYBES_SUPER_ADMIN_UID` in Google Cloud Console → Cloud Functions → Environment variables.
+Generic `role`, `superAdmin`, and `permissions` claims are **never trusted** by VYBES Cloud Functions, `firestore.rules`, `storage.rules`, or `AdminRepository.kt`. Server-side claim updates always read existing `userRecord.customClaims`, merge or strip ONLY VYBES keys, and preserve all unrelated sibling-app claims.
 
 ---
 
-## 4. Provision Primary Super Admin (`imaryan315@gmail.com`)
+## 3. Dedicated Storage Bucket Isolation (`VYBES_STORAGE_BUCKET`)
 
-1. Sign in once to VYBES using Google Sign-In with `imaryan315@gmail.com` (so Firebase Auth creates the verified user record).
-2. Confirm in **Firebase Console → Authentication → Users** that `email_verified` is `true` and copy the UID.
-3. Call `provisionSuperAdmin` while authenticated as `imaryan315@gmail.com` (or via Admin SDK script using Application Default Credentials — never commit service-account JSON keys to Git).
-4. Force-refresh the ID token inside VYBES (`Settings → VYBES Admin Console → Refresh icon`).
-5. Confirm `admin_roles/{uid}` contains `role: "SUPER_ADMIN"`, `status: "ACTIVE"`, and `protectedOwner: true`.
+Do **not** deploy default-deny `storage.rules` to `gen-lang-client-0495321550.firebasestorage.app` if any sibling app uses it.
+
+1. Create a dedicated bucket (suggested: `vybes-kxzpmr-media`) in the same region as your Firestore database.
+2. Configure environment variable on Cloud Functions:
+   ```bash
+   VYBES_STORAGE_BUCKET=vybes-kxzpmr-media
+   ```
+   If `VYBES_STORAGE_BUCKET` is absent or points to `gen-lang-client-0495321550.firebasestorage.app`, `deleteMediaPrefix` and `migrate_data_urls.js` **fail safely** instead of touching the shared default bucket, and `deleteAccountCascade` skips Storage cleanup (`storageCleanup: "SKIPPED_BUCKET_NOT_CONFIGURED"`).
+3. Bind `storage.rules` exclusively to the dedicated bucket using a Firebase deploy target in `.firebaserc` + `firebase.json` before running `firebase deploy --only storage:vybes-media`.
 
 ---
 
-## 5. Migrate Existing Data-URL Media to Firebase Storage (Dry-Run First)
+## 4. Cloud Functions Codebase Isolation (`vybes-kxzpmr`)
 
-Once the Storage bucket is live, run the dry-run migration script locally:
+`firebase.json` currently keeps `"codebase": "default"` until live `firebase functions:list` is verified, because blindly changing `codebase` after a `default` deployment can orphan or duplicate live functions.
+
+Once you confirm no sibling app conflicts (or after retiring old `default` VYBES-only deploys):
+```json
+"functions": [
+  {
+    "source": "functions",
+    "codebase": "vybes-kxzpmr",
+    "ignore": ["node_modules", ".git", "firebase-debug.log", "firebase-debug.*.log", "*.test.js"],
+    "predeploy": ["npm --prefix \"$RESOURCE_DIR\" run build"]
+  }
+]
+```
+Then deploy strictly that codebase:
+```bash
+firebase deploy --only functions:vybes-kxzpmr --project gen-lang-client-0495321550
+```
+
+All 10 exported functions remain intact (`provisionSuperAdmin`, `createTeamInvite`, `acceptTeamInvite`, `revokeTeamInvite`, `manageTeamMember`, `onNotificationCreated`, `onAnnouncementCreated`, `deleteAccountCascade`, `refreshMusicRecommendations`, `deleteMediaPrefix`). Both Firestore triggers bind explicitly to `ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854`.
+
+---
+
+## 5. Account Deletion & Refresh-Token Revocation (Shared Auth)
+
+Because Firebase Auth is shared across all 4 apps:
+- **Default deletion (`Settings → Delete Account`)** deletes **only VYBES data** inside the named VYBES database (and dedicated Storage prefixes when `VYBES_STORAGE_BUCKET` is set) and signs out locally — preserving the user's login for sibling apps.
+- **Irreversible shared Auth identity deletion** is strictly opt-in:
+  - Client UI: user must check the opt-in box AND type `DELETE`.
+  - Server callable `deleteAccountCascade`: requires `{ deleteSharedAuthIdentity: true, confirmDeleteSharedIdentity: "DELETE_SHARED_AUTH_ACCOUNT" }`.
+- **Team member suspension/removal (`manageTeamMember`)**: marks `admin_roles/{uid}` `SUSPENDED` / deletes it and strips ONLY VYBES custom claims. Shared `revokeRefreshTokens(targetUid)` is **not** called silently; pass `revokeSharedAuthSessions: true` only when you intentionally want to sign that user out of all 4 apps.
+
+---
+
+## 6. Data-URL Media Migration (Dry-Run First)
 
 ```bash
+export VYBES_STORAGE_BUCKET=vybes-kxzpmr-media
 GOOGLE_APPLICATION_CREDENTIALS=/path/to/local-adc.json \
   node functions/scripts/migrate_data_urls.js --dry-run
 ```
 
-Inspect the printed counts. When satisfied, back up Firestore first and re-run with `--apply`. Never run without a verified backup.
+Covers `public_profiles.avatarUrl`, `posts.{mediaUrl,mediaUrls,authorAvatarUrl}`, `reels.{mediaUrl,authorAvatarUrl}`, `stories.{mediaUrl,authorAvatarUrl}`, and `notes.authorAvatarUrl`. Back up Firestore (`gcloud firestore export`) before running with `--apply`. Never pass the shared default bucket unless you have verified it is unused by sibling apps.
 
 ---
 
-## 6. Enable Firebase Cloud Messaging (FCM)
+## 7. SMS Multi-Factor Authentication (Project-Wide Impact)
 
-1. Add `firebase-messaging` (via `libs.firebase.bom`) to `app/build.gradle.kts` when you wire live device token registration.
-2. Create Android notification channels matching `functions/src/services.ts`:
-   - `vybes_social`
-   - `vybes_security`
-   - `vybes_announcements`
-3. Upload device tokens to `users/{uid}/fcm_tokens/{tokenId}` with fields `{ token, platform: "android", updatedAt }`.
-4. Subscribe clients to topic `vybes_announcements` (and verified admins to `vybes_admins`).
+Enabling Identity Platform and SMS MFA in **Firebase Console → Authentication → Settings → Multi-factor authentication** applies **project-wide** to all 4 Android apps sharing `gen-lang-client-0495321550`.
 
----
-
-## 7. Enable SMS Multi-Factor Authentication (Optional, Recommended for Admins)
-
-1. In **Firebase Console → Authentication → Settings → Multi-factor authentication**, upgrade to **Identity Platform** and enable **SMS MFA**.
-2. Set SMS region policy and abuse protection (reCAPTCHA / App Check).
-3. Implement `PhoneMultiFactorGenerator` enrollment/verification UI in Settings for admin accounts, then toggle `requireAdminMfa` in `Admin Console → Platform Settings`.
-4. **Status:** Not active until enabled in Firebase Console and tested with a real SMS test number.
+- **VYBES (`com.aistudio.vybes.kxzpmr`):** Implements both enrollment (`SmsMfaEnrollmentDialog`) and email/password login challenge handling (`FirebaseAuthMultiFactorException` → `SmsMfaChallengeDialog`), preserving Google Sign-In.
+- **Sibling app compatibility requirement:** Any user who enrolls in SMS MFA will be challenged during email/password login in **every** app sharing this Auth pool. Sibling apps must either handle `FirebaseAuthMultiFactorException` or avoid sharing accounts with MFA-enrolled VYBES users.
+- **Status:** NOT enabled in Firebase Console yet; requires owner activation and real-device SMS testing.

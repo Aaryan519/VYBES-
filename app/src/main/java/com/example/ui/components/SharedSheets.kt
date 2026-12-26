@@ -28,14 +28,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.model.Comment
 import com.example.data.model.Conversation
+import com.example.data.model.PaginationLogic
 import com.example.data.model.Playlist
 import com.example.data.model.PublicProfile
 import com.example.data.model.Story
@@ -97,18 +103,30 @@ fun CommentsSheet(
     currentUid: String = "",
     isContentOwner: Boolean = false,
     hiddenWords: List<String> = emptyList(),
-    onSendComment: (String) -> Unit,
+    likedCommentIds: Set<String> = emptySet(),
+    hasMoreComments: Boolean = false,
+    isLoadingMoreComments: Boolean = false,
+    onLoadMoreComments: (() -> Unit)? = null,
+    onSendComment: (String, Comment?) -> Unit,
+    onToggleLikeComment: ((Comment) -> Unit)? = null,
     onDeleteComment: ((Comment) -> Unit)? = null,
     onToggleHideComment: ((Comment) -> Unit)? = null,
+    onReportComment: ((Comment) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
+    var replyTarget by remember { mutableStateOf<Comment?>(null) }
+
     val visibleComments = remember(comments, hiddenWords, isContentOwner) {
         comments.filter { c ->
             val hiddenByWord = hiddenWords.any { w -> w.isNotBlank() && c.text.lowercase().contains(w.trim().lowercase()) }
             isContentOwner || (!c.hidden && !hiddenByWord)
         }
     }
+    val threads = remember(visibleComments) {
+        PaginationLogic.groupCommentsByThread(visibleComments)
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -119,13 +137,13 @@ fun CommentsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(460.dp)
+                .height(520.dp)
                 .imePadding()
                 .padding(horizontal = 16.dp)
         ) {
             Text(title, style = MaterialTheme.typography.titleLarge, color = TextPrimary)
             Spacer(Modifier.height(12.dp))
-            if (visibleComments.isEmpty()) {
+            if (threads.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Text("No comments yet. Start the vibe!", color = TextSecondary)
                 }
@@ -134,37 +152,76 @@ fun CommentsSheet(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(visibleComments, key = { it.id }) { comment ->
-                        val canModerate = isContentOwner || comment.authorId == currentUid
-                        Row(verticalAlignment = Alignment.Top) {
-                            VybesAvatar(comment.authorAvatarUrl, comment.authorName, size = 34.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(comment.authorName, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(MediaUtils.formatRelativeTime(comment.createdAt), style = MaterialTheme.typography.labelSmall, color = TextMuted)
-                                    if (comment.hidden) {
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("(hidden)", style = MaterialTheme.typography.labelSmall, color = CoralError)
+                    items(threads, key = { (parent, _) -> parent.id }) { (parent, replies) ->
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CommentItemRow(
+                                comment = parent,
+                                currentUid = currentUid,
+                                isContentOwner = isContentOwner,
+                                isLiked = parent.id in likedCommentIds,
+                                isReply = false,
+                                onReply = { replyTarget = parent },
+                                onToggleLike = onToggleLikeComment,
+                                onDelete = onDeleteComment,
+                                onToggleHide = onToggleHideComment,
+                                onReport = onReportComment
+                            )
+                            replies.forEach { reply ->
+                                CommentItemRow(
+                                    comment = reply,
+                                    currentUid = currentUid,
+                                    isContentOwner = isContentOwner,
+                                    isLiked = reply.id in likedCommentIds,
+                                    isReply = true,
+                                    onReply = { replyTarget = reply },
+                                    onToggleLike = onToggleLikeComment,
+                                    onDelete = onDeleteComment,
+                                    onToggleHide = onToggleHideComment,
+                                    onReport = onReportComment
+                                )
+                            }
+                        }
+                    }
+                    if (hasMoreComments && onLoadMoreComments != null) {
+                        item(key = "load_more_comments") {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                if (isLoadingMoreComments) {
+                                    CircularProgressIndicator(color = ElectricPurpleBright, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                } else {
+                                    TextButton(
+                                        onClick = onLoadMoreComments,
+                                        modifier = Modifier.testTag("load_more_comments_btn")
+                                    ) {
+                                        Text("Load more comments", color = SoftLavender)
                                     }
                                 }
-                                Text(comment.text, style = MaterialTheme.typography.bodyMedium, color = if (comment.hidden) TextMuted else TextSecondary)
                             }
-                            if (canModerate) {
-                                Row {
-                                    if (isContentOwner && onToggleHideComment != null) {
-                                        TextButton(onClick = { onToggleHideComment(comment) }) {
-                                            Text(if (comment.hidden) "Show" else "Hide", style = MaterialTheme.typography.labelSmall, color = SoftLavender)
-                                        }
-                                    }
-                                    if (onDeleteComment != null) {
-                                        TextButton(onClick = { onDeleteComment(comment) }) {
-                                            Text("Del", style = MaterialTheme.typography.labelSmall, color = CoralError)
-                                        }
-                                    }
-                                }
-                            }
+                        }
+                    }
+                }
+            }
+            replyTarget?.let { target ->
+                Surface(
+                    color = ElevatedGlass,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Reply, null, tint = NeonCyan, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Replying to ${target.authorName}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NeonCyan,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        IconButton(onClick = { replyTarget = null }) {
+                            Icon(Icons.Rounded.Close, "Cancel reply", tint = TextMuted, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -179,7 +236,7 @@ fun CommentsSheet(
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
-                    placeholder = { Text("Add a comment...") },
+                    placeholder = { Text(if (replyTarget != null) "Write a reply..." else "Add a comment...") },
                     singleLine = true,
                     shape = RoundedCornerShape(18.dp),
                     modifier = Modifier.weight(1f),
@@ -189,13 +246,101 @@ fun CommentsSheet(
                 IconButton(
                     onClick = {
                         if (draft.isNotBlank()) {
-                            onSendComment(draft.trim())
+                            onSendComment(draft.trim(), replyTarget)
                             draft = ""
+                            replyTarget = null
                         }
                     },
                     modifier = Modifier.testTag("send_comment_btn")
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Send, "Send comment", tint = ElectricPurpleBright)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentItemRow(
+    comment: Comment,
+    currentUid: String,
+    isContentOwner: Boolean,
+    isLiked: Boolean,
+    isReply: Boolean,
+    onReply: () -> Unit,
+    onToggleLike: ((Comment) -> Unit)?,
+    onDelete: ((Comment) -> Unit)?,
+    onToggleHide: ((Comment) -> Unit)?,
+    onReport: ((Comment) -> Unit)?
+) {
+    val canDelete = isContentOwner || comment.authorId == currentUid
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = if (isReply) 38.dp else 0.dp)
+    ) {
+        VybesAvatar(comment.authorAvatarUrl, comment.authorName, size = if (isReply) 28.dp else 34.dp)
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(comment.authorName, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                Spacer(Modifier.width(8.dp))
+                Text(MediaUtils.formatRelativeTime(comment.createdAt), style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                if (comment.hidden) {
+                    Spacer(Modifier.width(6.dp))
+                    Text("(hidden)", style = MaterialTheme.typography.labelSmall, color = CoralError)
+                }
+            }
+            if (isReply && comment.replyToAuthorName.isNotBlank()) {
+                Text(
+                    "↳ @${comment.replyToAuthorName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NeonCyan
+                )
+            }
+            Text(comment.text, style = MaterialTheme.typography.bodyMedium, color = if (comment.hidden) TextMuted else TextSecondary)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (onToggleLike != null) {
+                    TextButton(
+                        onClick = { onToggleLike(comment) },
+                        modifier = Modifier.testTag("like_comment_btn_${comment.id}")
+                    ) {
+                        Icon(
+                            if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = if (isLiked) "Unlike comment" else "Like comment",
+                            tint = if (isLiked) CoralError else TextMuted,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        if (comment.likesCount > 0L) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(MediaUtils.formatCount(comment.likesCount), style = MaterialTheme.typography.labelSmall, color = if (isLiked) CoralError else TextMuted)
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = onReply,
+                    modifier = Modifier.testTag("reply_comment_btn_${comment.id}")
+                ) {
+                    Text("Reply", style = MaterialTheme.typography.labelSmall, color = SoftLavender)
+                }
+                if (isContentOwner && onToggleHide != null) {
+                    TextButton(onClick = { onToggleHide(comment) }) {
+                        Text(if (comment.hidden) "Show" else "Hide", style = MaterialTheme.typography.labelSmall, color = SoftLavender)
+                    }
+                }
+                if (canDelete && onDelete != null) {
+                    TextButton(onClick = { onDelete(comment) }) {
+                        Text("Del", style = MaterialTheme.typography.labelSmall, color = CoralError)
+                    }
+                }
+                if (comment.authorId != currentUid && onReport != null) {
+                    IconButton(onClick = { onReport(comment) }) {
+                        Icon(Icons.Rounded.Flag, "Report comment", tint = TextMuted, modifier = Modifier.size(14.dp))
+                    }
                 }
             }
         }

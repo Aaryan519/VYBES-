@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.model.Playlist
+import com.example.data.model.Post
 import com.example.data.model.PublicProfile
 import com.example.data.model.UiState
 import com.example.data.model.VybesTrack
@@ -88,6 +89,8 @@ fun ExploreScreen(
     bottomPadding: PaddingValues,
     onPlayTrack: (VybesTrack, List<VybesTrack>) -> Unit,
     onOpenReels: () -> Unit,
+    onOpenReel: (String) -> Unit = { onOpenReels() },
+    onOpenPost: (Post) -> Unit = {},
     onOpenPlaylist: (Playlist) -> Unit,
     onOpenCreatorProfile: (PublicProfile) -> Unit
 ) {
@@ -96,20 +99,39 @@ fun ExploreScreen(
     var activeFilter by remember { mutableStateOf("All") }
 
     val postsState by socialVm.postsState.collectAsState()
+    val explorePage by socialVm.pagination.explorePosts.state.collectAsState()
     val reelsState by socialVm.reelsState.collectAsState()
     val profiles by socialVm.allProfiles.collectAsState()
     val privateUser by socialVm.privateUser.collectAsState()
     val followingIds by socialVm.followingIds.collectAsState()
     val publicPlaylists by socialVm.publicPlaylists.collectAsState()
+    val playlistsPage by socialVm.pagination.publicPlaylists.state.collectAsState()
     val myPlaylists by socialVm.playlists.collectAsState()
     val searchHistory by socialVm.searchHistory.collectAsState()
     val musicState by musicVm.state.collectAsState()
 
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (explorePage.items.isEmpty() && !explorePage.isInitialLoading) {
+            socialVm.pagination.loadExplorePosts(reset = true)
+        }
+        if (playlistsPage.items.isEmpty() && !playlistsPage.isInitialLoading) {
+            socialVm.pagination.loadPublicPlaylists(reset = true)
+        }
+    }
+
     val blocked = privateUser?.blockedUids.orEmpty().toSet()
-    val posts = (postsState as? UiState.Success)?.data.orEmpty().filter { it.authorId !in blocked }
+    val livePosts = (postsState as? UiState.Success)?.data.orEmpty()
+    val posts = remember(explorePage.items, livePosts, blocked) {
+        com.example.data.model.PaginationLogic.mergeUniquePage(
+            existing = explorePage.items,
+            incoming = livePosts,
+            replaceExisting = false,
+            keySelector = { it.id }
+        ).filter { it.authorId !in blocked }
+    }
     val reels = (reelsState as? UiState.Success)?.data.orEmpty().filter { it.authorId !in blocked }
-    val allPlaylists = remember(publicPlaylists, myPlaylists) {
-        (myPlaylists + publicPlaylists).distinctBy { it.id }
+    val allPlaylists = remember(playlistsPage.items, publicPlaylists, myPlaylists) {
+        (myPlaylists + publicPlaylists + playlistsPage.items).distinctBy { it.id }
     }
 
     val trendingTags = remember(posts, reels) {
@@ -295,7 +317,7 @@ fun ExploreScreen(
                                         .height(190.dp)
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(ElevatedGlass)
-                                        .clickable { onOpenReels() }
+                                        .clickable { onOpenReel(reel.id) }
                                 ) {
                                     AsyncImage(reel.mediaUrl, reel.caption, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                                     Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xBB06060B)))))
@@ -428,7 +450,7 @@ fun ExploreScreen(
                                         .aspectRatio(1f)
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(ElevatedGlass)
-                                        .clickable { post.toAttachedTrackOrNull()?.let { onPlayTrack(it, listOf(it)) } }
+                                        .clickable { onOpenPost(post) }
                                 ) {
                                     AsyncImage(post.mediaUrl, post.caption, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                                     if (post.attachedTrackId.isNotBlank()) {
@@ -439,6 +461,19 @@ fun ExploreScreen(
                                 }
                             }
                             repeat(3 - rowPosts.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                    if (explorePage.hasMore && q.isBlank()) {
+                        item(key = "explore_load_more") {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                if (explorePage.isLoadingMore) {
+                                    androidx.compose.material3.CircularProgressIndicator(color = ElectricPurpleBright, modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                } else {
+                                    TextButton(onClick = { socialVm.pagination.loadExplorePosts(reset = false) }) {
+                                        Text("Load more posts", color = SoftLavender)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

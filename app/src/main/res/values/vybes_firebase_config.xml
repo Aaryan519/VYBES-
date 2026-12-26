@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Explicit dedicated VYBES Cloud Storage bucket. Never falls back to the shared default bucket. -->
+    <string name="vybes_storage_bucket" translatable="false">gs://vybes-kxzpmr-media</string>
+
+    <!--
+      Explicit Cloud Functions region. Intentionally left empty until the live deployed region
+      is confirmed via `firebase functions:list` (backend functions/src/{admin,services}.ts do
+      not currently set an explicit region or setGlobalOptions). Fails closed when blank.
+    -->
+    <string name="vybes_functions_region" translatable="false"></string>
+</resources>

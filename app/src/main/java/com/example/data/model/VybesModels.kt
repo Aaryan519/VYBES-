@@ -71,6 +71,9 @@ data class PublicProfile(
     val nowPlayingArtist: String = "",
     val nowPlayingArtUrl: String = "",
     val nowPlayingStreamUrl: String = "",
+    val pinnedPostIds: List<String> = emptyList(),
+    val creatorCategory: String = "",
+    val verified: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -83,6 +86,7 @@ data class Post(
     val authorName: String = "",
     val authorUsername: String = "",
     val authorAvatarUrl: String = "",
+    val authorPrivate: Boolean = false,
     val mediaUrl: String = "",
     val mediaUrls: List<String> = emptyList(),
     val mediaType: String = "PHOTO",
@@ -130,6 +134,7 @@ data class Reel(
     val authorName: String = "",
     val authorUsername: String = "",
     val authorAvatarUrl: String = "",
+    val authorPrivate: Boolean = false,
     val mediaUrl: String = "",
     val mediaUrls: List<String> = emptyList(),
     val mediaType: String = "PHOTO",
@@ -149,6 +154,7 @@ data class Reel(
     val likesCount: Long = 0L,
     val commentsCount: Long = 0L,
     val savesCount: Long = 0L,
+    val viewsCount: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -174,9 +180,11 @@ data class Story(
     val authorId: String = "",
     val authorName: String = "",
     val authorAvatarUrl: String = "",
+    val authorPrivate: Boolean = false,
     val mediaUrl: String = "",
     val mediaType: String = "PHOTO", // PHOTO | VIDEO
-    val audience: String = "EVERYONE", // EVERYONE | FOLLOWERS | CLOSE_FRIENDS
+    val audience: String = "PUBLIC", // PUBLIC | EVERYONE | FOLLOWERS | CLOSE_FRIENDS
+    val closeFriendUids: List<String> = emptyList(),
     val caption: String = "",
     val attachedTrackId: String = "",
     val attachedTrackTitle: String = "",
@@ -186,8 +194,15 @@ data class Story(
     val attachedTrackDurationMs: Long = 0L,
     val viewersCount: Long = 0L,
     val expiresAtMs: Long = 0L,
+    val archived: Boolean = false,
+    val restoredAtMs: Long = 0L,
+    val stickerConfigs: List<Map<String, Any?>> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null
 ) {
+    fun isExpired(nowMs: Long = System.currentTimeMillis()): Boolean = expiresAtMs in 1..nowMs
+
+    fun parsedStickers(): List<StorySticker> = stickerConfigs.mapNotNull { StorySticker.fromMap(it) }
+
     fun toAttachedTrackOrNull(): VybesTrack? {
         if (attachedTrackId.isBlank() || attachedTrackStreamUrl.isBlank()) return null
         return VybesTrack(
@@ -229,10 +244,13 @@ data class StoryReaction(
 data class StoryHighlight(
     @DocumentId val id: String = "",
     val ownerId: String = "",
+    val ownerPrivate: Boolean = false,
     val title: String = "",
     val coverUrl: String = "",
     val storyMediaUrls: List<String> = emptyList(),
     val storyCaptions: List<String> = emptyList(),
+    val storyIds: List<String> = emptyList(),
+    val sortOrder: Int = 0,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -247,6 +265,9 @@ data class Comment(
     val authorAvatarUrl: String = "",
     val text: String = "",
     val hidden: Boolean = false,
+    val parentCommentId: String = "",
+    val replyToAuthorName: String = "",
+    val likesCount: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 
@@ -341,7 +362,22 @@ data class FollowEdge(
     @DocumentId val id: String = "",
     val followerId: String = "",
     val targetId: String = "",
+    val targetPrivate: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class FollowRequest(
+    @DocumentId val id: String = "",
+    val requesterId: String = "",
+    val targetId: String = "",
+    val requesterName: String = "",
+    val requesterUsername: String = "",
+    val requesterAvatarUrl: String = "",
+    val status: String = "PENDING", // PENDING | ACCEPTED | DECLINED
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
 @Keep
@@ -349,6 +385,7 @@ data class FollowEdge(
 data class Conversation(
     @DocumentId val id: String = "",
     val memberUids: List<String> = emptyList(),
+    val adminUids: List<String> = emptyList(),
     val memberNames: Map<String, String> = emptyMap(),
     val memberAvatars: Map<String, String> = emptyMap(),
     val groupChat: Boolean = false,
@@ -406,6 +443,8 @@ data class ChatMessage(
     val sharedPlaylistId: String = "",
     val sharedPlaylistTitle: String = "",
     val sharedPostId: String = "",
+    val forwarded: Boolean = false,
+    val forwardedFromName: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null
 ) {
     fun toSharedTrackOrNull(): VybesTrack? {
@@ -486,3 +525,46 @@ data class SearchHistoryItem(
     val query: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null
 )
+
+@Keep
+@IgnoreExtraProperties
+data class NoteItem(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val authorName: String = "",
+    val authorUsername: String = "",
+    val authorAvatarUrl: String = "",
+    val authorPrivate: Boolean = false,
+    val text: String = "",
+    val emoji: String = "",
+    val audience: String = "FOLLOWERS", // PUBLIC | FOLLOWERS | CLOSE_FRIENDS
+    val closeFriendUids: List<String> = emptyList(),
+    val attachedTrackId: String = "",
+    val attachedTrackTitle: String = "",
+    val attachedTrackArtist: String = "",
+    val attachedTrackArtUrl: String = "",
+    val attachedTrackStreamUrl: String = "",
+    val attachedTrackDurationMs: Long = 0L,
+    val likedByUids: List<String> = emptyList(),
+    val expiresAtMs: Long = 0L,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun isActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        expiresAtMs > nowMs && (text.isNotBlank() || emoji.isNotBlank() || attachedTrackId.isNotBlank())
+
+    fun toAttachedTrackOrNull(): VybesTrack? {
+        if (attachedTrackId.isBlank() || attachedTrackStreamUrl.isBlank()) return null
+        return VybesTrack(
+            trackId = attachedTrackId,
+            title = attachedTrackTitle.ifBlank { "Note Track" },
+            artist = attachedTrackArtist.ifBlank { "Artist" },
+            artworkUrl = attachedTrackArtUrl,
+            streamUrl = attachedTrackStreamUrl,
+            durationMs = attachedTrackDurationMs,
+            provider = "AUDIUS",
+            fullTrackAvailable = true
+        )
+    }
+}
+

@@ -4,6 +4,7 @@ import com.example.data.model.ChatMessage
 import com.example.data.model.Comment
 import com.example.data.model.Conversation
 import com.example.data.model.FollowEdge
+import com.example.data.model.FollowRequest
 import com.example.data.model.NotificationItem
 import com.example.data.model.Playlist
 import com.example.data.model.Post
@@ -15,6 +16,7 @@ import com.example.data.model.Story
 import com.example.data.model.UserPrivate
 import com.example.data.model.VybesTrack
 import com.example.util.MediaUtils
+import com.example.util.ReelNotificationPolicy
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -23,10 +25,13 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
@@ -285,6 +290,7 @@ class VybesRepository(
             )
         ).await()
         val profileUpdates = mutableMapOf<String, Any>(
+            "privateAccount" to privateAccount,
             "showMusicActivity" to showMusicActivity,
             "updatedAt" to FieldValue.serverTimestamp()
         )
@@ -295,7 +301,9 @@ class VybesRepository(
             profileUpdates["nowPlayingArtUrl"] = ""
             profileUpdates["nowPlayingStreamUrl"] = ""
         }
+        // Update public_profiles.privateAccount FIRST so subsequent sync & new writes observe fresh state
         db.collection("public_profiles").document(uid).update(profileUpdates).await()
+        syncPrivacyFlags(db, uid, privateAccount)
     }
 
     suspend fun updateNowPlayingStatus(track: VybesTrack?, showMusicActivity: Boolean): Result<Unit> =
@@ -312,7 +320,7 @@ class VybesRepository(
             db.collection("public_profiles").document(uid).update(updates).await()
         }
 
-    // --- Follows ---
+    // --- Follows & Private Account Follow Requests ---
     fun observeMyFollows(uid: String): Flow<List<FollowEdge>> =
         db.collection("follows")
             .whereEqualTo("followerId", uid)
@@ -320,46 +328,236 @@ class VybesRepository(
             .map { snap -> snap.toObjects(FollowEdge::class.java, estimate) }
             .logFirestoreErrors(OperationType.LIST, "follows", uid)
 
-    suspend fun toggleFollow(targetUserId: String, myProfile: PublicProfile, currentlyFollowing: Boolean): Result<Unit> =
-        runMutation(OperationType.WRITE, "follows") { uid ->
-            require(targetUserId.isNotBlank() && targetUserId != uid) { "Cannot follow yourself" }
-            val followId = "${uid}_$targetUserId"
-            val edgeRef = db.collection("follows").document(followId)
-            val targetRef = db.collection("public_profiles").document(targetUserId)
-            val meRef = db.collection("public_profiles").document(uid)
-            if (currentlyFollowing) {
-                edgeRef.delete().await()
-                runCatching { targetRef.update(mapOf("followersCount" to FieldValue.increment(-1L), "updatedAt" to FieldValue.serverTimestamp())).await() }
-                runCatching { meRef.update(mapOf("followingCount" to FieldValue.increment(-1L), "updatedAt" to FieldValue.serverTimestamp())).await() }
-            } else {
-                edgeRef.set(
-                    mapOf(
-                        "followerId" to uid,
-                        "targetId" to targetUserId,
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-                runCatching { targetRef.update(mapOf("followersCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())).await() }
-                runCatching { meRef.update(mapOf("followingCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())).await() }
-                sendNotification(
-                    targetUserId = targetUserId,
-                    senderName = myProfile.displayName.ifBlank { "Someone" },
-                    senderAvatarUrl = myProfile.avatarUrl,
-                    type = "FOLLOW",
-                    message = "${myProfile.displayName.ifBlank { "Someone" }} started following you",
-                    refId = uid
+    fun observeIncomingFollowRequests(uid: String): Flow<List<FollowRequest>> =
+        db.collection("follow_requests")
+            .whereEqualTo("targetId", uid)
+            .whereEqualTo("status", "PENDING")
+            .snapshots()
+            .map { snap ->
+                snap.toObjects(FollowRequest::class.java, estimate)
+                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+            }
+            .logFirestoreErrors(OperationType.LIST, "follow_requests", uid)
+
+    fun observeOutgoingFollowRequests(uid: String): Flow<List<FollowRequest>> =
+        db.collection("follow_requests")
+            .whereEqualTo("requesterId", uid)
+            .whereEqualTo("status", "PENDING")
+            .snapshots()
+            .map { snap -> snap.toObjects(FollowRequest::class.java, estimate) }
+            .logFirestoreErrors(OperationType.LIST, "follow_requests", uid)
+
+    suspend fun sendFollowRequest(targetUserId: String, myProfile: PublicProfile): Result<Unit> =
+        runMutation(OperationType.CREATE, "follow_requests") { uid ->
+            require(targetUserId.isNotBlank() && targetUserId != uid) { "Cannot request to follow yourself" }
+            val reqId = "${uid}_$targetUserId"
+            val reqRef = db.collection("follow_requests").document(reqId)
+            val existing = runCatching { reqRef.get().await() }.getOrNull()
+            if (existing != null && existing.exists()) {
+                val status = existing.getString("status")
+                if (status == "PENDING") return@runMutation
+                // Delete prior terminal request so a fresh request can be created cleanly
+                reqRef.delete().await()
+            }
+            reqRef.set(
+                mapOf(
+                    "requesterId" to uid,
+                    "targetId" to targetUserId,
+                    "requesterName" to myProfile.displayName.ifBlank { "VYBES User" }.take(80),
+                    "requesterUsername" to myProfile.username.take(40),
+                    "requesterAvatarUrl" to myProfile.avatarUrl.take(200000),
+                    "status" to "PENDING",
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
+            ).await()
+            sendNotification(
+                targetUserId = targetUserId,
+                senderName = myProfile.displayName.ifBlank { "Someone" },
+                senderAvatarUrl = myProfile.avatarUrl,
+                type = "REQUEST",
+                message = "${myProfile.displayName.ifBlank { "Someone" }} requested to follow you",
+                refId = uid
+            )
+        }
+
+    suspend fun cancelFollowRequest(targetUserId: String): Result<Unit> =
+        runMutation(OperationType.DELETE, "follow_requests") { uid ->
+            require(targetUserId.isNotBlank() && targetUserId != uid) { "Invalid target user" }
+            db.collection("follow_requests").document("${uid}_$targetUserId").delete().await()
+        }
+
+    suspend fun acceptFollowRequest(request: FollowRequest, myProfile: PublicProfile): Result<Unit> =
+        runMutation(OperationType.WRITE, "follow_requests/${request.requesterId}") { uid ->
+            require(request.targetId == uid && request.requesterId.isNotBlank()) { "Unauthorized follow request action" }
+            val edgeId = "${request.requesterId}_$uid"
+            val reqRef = db.collection("follow_requests").document(edgeId)
+            val edgeRef = db.collection("follows").document(edgeId)
+            val batch = db.batch()
+            // Create follows edge FIRST (in batch, rule sees PENDING status of reqRef before update commits)
+            batch.set(
+                edgeRef,
+                mapOf(
+                    "followerId" to request.requesterId,
+                    "targetId" to uid,
+                    "targetPrivate" to myProfile.privateAccount,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(
+                reqRef,
+                mapOf(
+                    "status" to "ACCEPTED",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            runCatching {
+                db.collection("public_profiles").document(uid)
+                    .update(mapOf("followersCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())).await()
+            }
+            runCatching {
+                db.collection("public_profiles").document(request.requesterId)
+                    .update(mapOf("followingCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())).await()
+            }
+            sendNotification(
+                targetUserId = request.requesterId,
+                senderName = myProfile.displayName.ifBlank { "Someone" },
+                senderAvatarUrl = myProfile.avatarUrl,
+                type = "FOLLOW",
+                message = "${myProfile.displayName.ifBlank { "Someone" }} accepted your follow request",
+                refId = uid
+            )
+        }
+
+    suspend fun declineFollowRequest(request: FollowRequest): Result<Unit> =
+        runMutation(OperationType.UPDATE, "follow_requests/${request.requesterId}") { uid ->
+            require(request.targetId == uid && request.requesterId.isNotBlank()) { "Unauthorized follow request action" }
+            db.collection("follow_requests").document("${request.requesterId}_$uid")
+                .update(mapOf("status" to "DECLINED", "updatedAt" to FieldValue.serverTimestamp())).await()
+        }
+
+    suspend fun removeFollower(followerUid: String): Result<Unit> =
+        runMutation(OperationType.DELETE, "follows/$followerUid") { uid ->
+            require(followerUid.isNotBlank() && followerUid != uid) { "Invalid follower" }
+            val edgeId = "${followerUid}_$uid"
+            db.collection("follows").document(edgeId).delete().await()
+            runCatching {
+                db.collection("public_profiles").document(uid)
+                    .update(mapOf("followersCount" to FieldValue.increment(-1L), "updatedAt" to FieldValue.serverTimestamp())).await()
+            }
+            runCatching {
+                db.collection("public_profiles").document(followerUid)
+                    .update(mapOf("followingCount" to FieldValue.increment(-1L), "updatedAt" to FieldValue.serverTimestamp())).await()
             }
         }
 
-    // --- Posts ---
-    fun observePosts(uid: String): Flow<List<Post>> =
-        db.collection("posts")
+    suspend fun toggleFollow(
+        targetUserId: String,
+        myProfile: PublicProfile,
+        currentlyFollowing: Boolean,
+        targetPrivate: Boolean = false
+    ): Result<Unit> = runMutation(OperationType.WRITE, "follows") { uid ->
+        require(targetUserId.isNotBlank() && targetUserId != uid) { "Cannot follow yourself" }
+        val followId = "${uid}_$targetUserId"
+        val edgeRef = db.collection("follows").document(followId)
+        val targetRef = db.collection("public_profiles").document(targetUserId)
+        val meRef = db.collection("public_profiles").document(uid)
+        if (currentlyFollowing) {
+            edgeRef.delete().await()
+            runCatching { targetRef.update(mapOf("followersCount" to FieldValue.increment(-1L), "updatedAt" to FieldValue.serverTimestamp())).await() }
+            runCatching { meRef.update(mapOf("followingCount" to FieldValue.increment(-1L), "updatedAt" to FieldValue.serverTimestamp())).await() }
+        } else if (targetPrivate) {
+            sendFollowRequest(targetUserId, myProfile).getOrThrow()
+        } else {
+            edgeRef.set(
+                mapOf(
+                    "followerId" to uid,
+                    "targetId" to targetUserId,
+                    "targetPrivate" to false,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            runCatching { targetRef.update(mapOf("followersCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())).await() }
+            runCatching { meRef.update(mapOf("followingCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())).await() }
+            sendNotification(
+                targetUserId = targetUserId,
+                senderName = myProfile.displayName.ifBlank { "Someone" },
+                senderAvatarUrl = myProfile.avatarUrl,
+                type = "FOLLOW",
+                message = "${myProfile.displayName.ifBlank { "Someone" }} started following you",
+                refId = uid
+            )
+        }
+    }
+
+    // --- Posts (Privacy-partitioned) ---
+    fun observePosts(uid: String, followingIds: Set<String> = emptySet()): Flow<List<Post>> = callbackFlow {
+        if (uid.isBlank()) {
+            trySend(emptyList())
+            awaitClose { }
+            return@callbackFlow
+        }
+        val col = db.collection("posts")
+        val buckets = LinkedHashMap<String, List<Post>>()
+        val regs = mutableListOf<ListenerRegistration>()
+
+        fun emitMerged() {
+            val merged = buckets.values
+                .flatten()
+                .distinctBy { it.id }
+                .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                .take(80)
+            trySend(merged)
+        }
+
+        // 1. Public posts
+        regs += col.whereEqualTo("authorPrivate", false)
             .orderBy("createdAt", Query.Direction.DESCENDING)
-            .limit(60)
-            .snapshots()
-            .map { snap -> snap.toObjects(Post::class.java, estimate) }
-            .logFirestoreErrors(OperationType.LIST, "posts", uid)
+            .limit(50)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    handleFirestoreError(err, OperationType.LIST, "posts(public)")
+                    buckets["public"] = emptyList()
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                buckets["public"] = snap?.toObjects(Post::class.java, estimate).orEmpty()
+                emitMerged()
+            }
+
+        // 2. My own posts
+        regs += col.whereEqualTo("authorId", uid)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(40)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    buckets["me"] = emptyList()
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                buckets["me"] = snap?.toObjects(Post::class.java, estimate).orEmpty()
+                emitMerged()
+            }
+
+        // 3. Posts from approved followed accounts (rules verify follows/{uid}_{authorId})
+        followingIds.filter { it != uid }.take(30).forEach { fUid ->
+            regs += col.whereEqualTo("authorId", fUid)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(20)
+                .addSnapshotListener { snap, err ->
+                    if (err != null) {
+                        buckets["f_$fUid"] = emptyList()
+                        emitMerged()
+                        return@addSnapshotListener
+                    }
+                    buckets["f_$fUid"] = snap?.toObjects(Post::class.java, estimate).orEmpty()
+                    emitMerged()
+                }
+        }
+
+        awaitClose { regs.forEach { it.remove() } }
+    }
 
     suspend fun createPost(
         profile: PublicProfile,
@@ -446,13 +644,18 @@ class VybesRepository(
             db.collection("posts").document(post.id).update(
                 mapOf("commentsCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())
             ).await()
-            if (post.authorId != uid) {
+            if (ReelNotificationPolicy.shouldNotify(uid, post.authorId, emptySet())) {
+                val name = myProfile.displayName.ifBlank { "Someone" }
                 sendNotification(
                     targetUserId = post.authorId,
-                    senderName = myProfile.displayName.ifBlank { "Someone" },
+                    senderName = name,
                     senderAvatarUrl = myProfile.avatarUrl,
                     type = "COMMENT",
-                    message = "${myProfile.displayName.ifBlank { "Someone" }} commented: ${trimmed.take(80)}",
+                    message = ReelNotificationPolicy.commentMessage(
+                        senderName = name,
+                        isPrivateReel = post.authorPrivate,
+                        commentPreview = trimmed
+                    ),
                     refId = post.id
                 )
             }
@@ -476,31 +679,155 @@ class VybesRepository(
             }
         }
 
-    // --- Stories ---
-    fun observeActiveStories(uid: String): Flow<List<Story>> =
-        db.collection("stories")
+    // --- Stories (Privacy-partitioned) ---
+    fun observeActiveStories(uid: String, followingIds: Set<String> = emptySet()): Flow<List<Story>> = callbackFlow {
+        if (uid.isBlank()) {
+            trySend(emptyList())
+            awaitClose { }
+            return@callbackFlow
+        }
+        val col = db.collection("stories")
+        val buckets = LinkedHashMap<String, List<Story>>()
+        val regs = mutableListOf<ListenerRegistration>()
+        val now = System.currentTimeMillis()
+
+        fun emitMerged() {
+            val checkNow = System.currentTimeMillis()
+            val merged = buckets.values
+                .flatten()
+                .filter { it.authorId == uid || it.expiresAtMs > checkNow }
+                .distinctBy { it.id }
+                .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+            trySend(merged)
+        }
+
+        // 1. My own stories (owner can read active or expired)
+        regs += col.whereEqualTo("authorId", uid)
             .orderBy("createdAt", Query.Direction.DESCENDING)
-            .limit(40)
-            .snapshots()
-            .map { snap ->
-                val now = System.currentTimeMillis()
-                snap.toObjects(Story::class.java, estimate).filter { it.expiresAtMs > now }
+            .limit(20)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    buckets["me"] = emptyList()
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                buckets["me"] = snap?.toObjects(Story::class.java, estimate).orEmpty()
+                emitMerged()
             }
-            .logFirestoreErrors(OperationType.LIST, "stories", uid)
+
+        // 2. Active PUBLIC stories from public accounts
+        regs += col.whereEqualTo("authorPrivate", false)
+            .whereEqualTo("audience", "PUBLIC")
+            .whereGreaterThan("expiresAtMs", now)
+            .orderBy("expiresAtMs", Query.Direction.DESCENDING)
+            .limit(40)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    buckets["public"] = emptyList()
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                buckets["public"] = snap?.toObjects(Story::class.java, estimate).orEmpty()
+                emitMerged()
+            }
+
+        // 3. Legacy active EVERYONE stories from public accounts
+        regs += col.whereEqualTo("authorPrivate", false)
+            .whereEqualTo("audience", "EVERYONE")
+            .whereGreaterThan("expiresAtMs", now)
+            .orderBy("expiresAtMs", Query.Direction.DESCENDING)
+            .limit(25)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    buckets["everyone_legacy"] = emptyList()
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                buckets["everyone_legacy"] = snap?.toObjects(Story::class.java, estimate).orEmpty()
+                emitMerged()
+            }
+
+        // 4. Active CLOSE_FRIENDS stories explicitly including uid
+        regs += col.whereEqualTo("audience", "CLOSE_FRIENDS")
+            .whereArrayContains("closeFriendUids", uid)
+            .whereGreaterThan("expiresAtMs", now)
+            .orderBy("expiresAtMs", Query.Direction.DESCENDING)
+            .limit(40)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    buckets["close_friends"] = emptyList()
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                buckets["close_friends"] = snap?.toObjects(Story::class.java, estimate).orEmpty()
+                emitMerged()
+            }
+
+        // 5. Active FOLLOWERS stories from approved followed accounts
+        followingIds.filter { it != uid }.take(30).forEach { fUid ->
+            regs += col.whereEqualTo("authorId", fUid)
+                .whereEqualTo("audience", "FOLLOWERS")
+                .whereGreaterThan("expiresAtMs", now)
+                .orderBy("expiresAtMs", Query.Direction.DESCENDING)
+                .limit(10)
+                .addSnapshotListener { snap, err ->
+                    if (err != null) {
+                        buckets["f_${fUid}_fol"] = emptyList()
+                        emitMerged()
+                        return@addSnapshotListener
+                    }
+                    buckets["f_${fUid}_fol"] = snap?.toObjects(Story::class.java, estimate).orEmpty()
+                    emitMerged()
+                }
+            regs += col.whereEqualTo("authorId", fUid)
+                .whereEqualTo("audience", "PUBLIC")
+                .whereGreaterThan("expiresAtMs", now)
+                .orderBy("expiresAtMs", Query.Direction.DESCENDING)
+                .limit(10)
+                .addSnapshotListener { snap, err ->
+                    if (err != null) {
+                        buckets["f_${fUid}_pub"] = emptyList()
+                        emitMerged()
+                        return@addSnapshotListener
+                    }
+                    buckets["f_${fUid}_pub"] = snap?.toObjects(Story::class.java, estimate).orEmpty()
+                    emitMerged()
+                }
+        }
+
+        awaitClose { regs.forEach { it.remove() } }
+    }
 
     suspend fun createStory(
         profile: PublicProfile,
         mediaUrl: String,
         caption: String,
-        attachedTrack: VybesTrack?
+        attachedTrack: VybesTrack?,
+        audience: String = "PUBLIC",
+        closeFriendUids: List<String> = emptyList()
     ): Result<Unit> = runMutation(OperationType.CREATE, "stories") { uid ->
         require(mediaUrl.isNotBlank()) { "Please select an image for your story" }
+        val normalizedAudience = when (audience) {
+            "EVERYONE", "PUBLIC" -> "PUBLIC"
+            "FOLLOWERS" -> "FOLLOWERS"
+            "CLOSE_FRIENDS" -> "CLOSE_FRIENDS"
+            else -> "PUBLIC"
+        }
+        val safeCloseFriends = if (normalizedAudience == "CLOSE_FRIENDS") {
+            closeFriendUids.filter { it.isNotBlank() && it != uid }.distinct().take(100)
+        } else {
+            emptyList()
+        }
         val payload = mutableMapOf<String, Any?>(
             "authorId" to uid,
             "authorName" to profile.displayName.ifBlank { "VYBES User" }.take(80),
             "authorAvatarUrl" to profile.avatarUrl.take(200000),
+            "authorPrivate" to profile.privateAccount,
             "mediaUrl" to mediaUrl.take(250000),
+            "audience" to normalizedAudience,
+            "closeFriendUids" to safeCloseFriends,
             "caption" to caption.trim().take(400),
+            "viewersCount" to 0L,
             "expiresAtMs" to (System.currentTimeMillis() + 24L * 60L * 60L * 1000L),
             "createdAt" to FieldValue.serverTimestamp()
         )
@@ -515,14 +842,70 @@ class VybesRepository(
         db.collection("stories").document().set(payload.filterValues { it != null }).await()
     }
 
-    // --- Reels ---
-    fun observeReels(uid: String): Flow<List<Reel>> =
-        db.collection("reels")
+    // --- Reels (Privacy-partitioned) ---
+    fun observeReels(uid: String, followingIds: Set<String> = emptySet()): Flow<List<Reel>> = callbackFlow {
+        if (uid.isBlank()) {
+            trySend(emptyList())
+            awaitClose { }
+            return@callbackFlow
+        }
+        val col = db.collection("reels")
+        val buckets = LinkedHashMap<String, List<Reel>>()
+        val regs = mutableListOf<ListenerRegistration>()
+
+        fun emitMerged() {
+            val merged = buckets.values
+                .flatten()
+                .distinctBy { it.id }
+                .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                .take(60)
+            trySend(merged)
+        }
+
+        regs += col.whereEqualTo("authorPrivate", false)
             .orderBy("createdAt", Query.Direction.DESCENDING)
             .limit(40)
-            .snapshots()
-            .map { snap -> snap.toObjects(Reel::class.java, estimate) }
-            .logFirestoreErrors(OperationType.LIST, "reels", uid)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    handleFirestoreError(err, OperationType.LIST, "reels(public)")
+                    buckets["public"] = emptyList()
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                buckets["public"] = snap?.toObjects(Reel::class.java, estimate).orEmpty()
+                emitMerged()
+            }
+
+        regs += col.whereEqualTo("authorId", uid)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(30)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    buckets["me"] = emptyList()
+                    emitMerged()
+                    return@addSnapshotListener
+                }
+                buckets["me"] = snap?.toObjects(Reel::class.java, estimate).orEmpty()
+                emitMerged()
+            }
+
+        followingIds.filter { it != uid }.take(30).forEach { fUid ->
+            regs += col.whereEqualTo("authorId", fUid)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(15)
+                .addSnapshotListener { snap, err ->
+                    if (err != null) {
+                        buckets["f_$fUid"] = emptyList()
+                        emitMerged()
+                        return@addSnapshotListener
+                    }
+                    buckets["f_$fUid"] = snap?.toObjects(Reel::class.java, estimate).orEmpty()
+                    emitMerged()
+                }
+        }
+
+        awaitClose { regs.forEach { it.remove() } }
+    }
 
     suspend fun createReel(
         profile: PublicProfile,
@@ -539,7 +922,12 @@ class VybesRepository(
         docRef.id
     }
 
-    suspend fun toggleReelLike(reel: Reel, currentlyLiked: Boolean): Result<Unit> =
+    suspend fun toggleReelLike(
+        reel: Reel,
+        currentlyLiked: Boolean,
+        myProfile: PublicProfile? = null,
+        blockedUids: Set<String> = emptySet()
+    ): Result<Unit> =
         runMutation(OperationType.WRITE, "reels/${reel.id}/likes") { uid ->
             val likeRef = db.collection("reels").document(reel.id).collection("likes").document(uid)
             val reelRef = db.collection("reels").document(reel.id)
@@ -551,6 +939,18 @@ class VybesRepository(
             } else {
                 likeRef.set(mapOf("userId" to uid, "createdAt" to FieldValue.serverTimestamp())).await()
                 reelRef.update(mapOf("likesCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())).await()
+                if (ReelNotificationPolicy.shouldNotify(uid, reel.authorId, blockedUids)) {
+                    val name = myProfile?.displayName?.ifBlank { "Someone" } ?: "Someone"
+                    sendNotification(
+                        targetUserId = reel.authorId,
+                        senderName = name,
+                        senderAvatarUrl = myProfile?.avatarUrl.orEmpty(),
+                        type = "LIKE",
+                        message = ReelNotificationPolicy.likeMessage(name),
+                        refId = reel.id,
+                        notificationId = ReelNotificationPolicy.likeNotificationId(reel.id, uid)
+                    )
+                }
             }
         }
 
@@ -567,7 +967,12 @@ class VybesRepository(
             .map { snap -> snap.toObjects(Comment::class.java, estimate) }
             .logFirestoreErrors(OperationType.LIST, "reels/$reelId/comments", uid)
 
-    suspend fun addReelComment(reel: Reel, myProfile: PublicProfile, text: String): Result<Unit> =
+    suspend fun addReelComment(
+        reel: Reel,
+        myProfile: PublicProfile,
+        text: String,
+        blockedUids: Set<String> = emptySet()
+    ): Result<Unit> =
         runMutation(OperationType.CREATE, "reels/${reel.id}/comments") { uid ->
             val trimmed = text.trim().take(1000)
             require(trimmed.isNotEmpty()) { "Comment cannot be empty" }
@@ -584,6 +989,21 @@ class VybesRepository(
             db.collection("reels").document(reel.id).update(
                 mapOf("commentsCount" to FieldValue.increment(1L), "updatedAt" to FieldValue.serverTimestamp())
             ).await()
+            if (ReelNotificationPolicy.shouldNotify(uid, reel.authorId, blockedUids)) {
+                val name = myProfile.displayName.ifBlank { "Someone" }
+                sendNotification(
+                    targetUserId = reel.authorId,
+                    senderName = name,
+                    senderAvatarUrl = myProfile.avatarUrl,
+                    type = "COMMENT",
+                    message = ReelNotificationPolicy.commentMessage(
+                        senderName = name,
+                        isPrivateReel = reel.authorPrivate,
+                        commentPreview = trimmed
+                    ),
+                    refId = reel.id
+                )
+            }
         }
 
     // --- Music Library: Liked, Recently Played, Downloads ---
@@ -682,6 +1102,14 @@ class VybesRepository(
             .snapshots()
             .map { snap -> snap.toObjects(Playlist::class.java, estimate) }
             .logFirestoreErrors(OperationType.LIST, "playlists", uid)
+
+    suspend fun fetchPlaylistById(playlistId: String): Result<Playlist?> =
+        runMutationValue(OperationType.GET, "playlists/$playlistId") {
+            val safeId = playlistId.trim()
+            if (safeId.isBlank()) return@runMutationValue null
+            val snap = db.collection("playlists").document(safeId).get().await()
+            if (!snap.exists()) null else snap.toObject(Playlist::class.java, estimate)
+        }
 
     suspend fun createPlaylist(
         ownerProfile: PublicProfile,
@@ -790,6 +1218,10 @@ class VybesRepository(
                         ),
                         "groupChat" to false,
                         "groupName" to "",
+                        "adminUids" to emptyList<String>(),
+                        "isRequest" to false,
+                        "requestStatus" to "ACCEPTED",
+                        "requestRecipientIds" to emptyList<String>(),
                         "lastMessage" to "Started a conversation",
                         "lastMessageSenderId" to uid,
                         "createdAt" to FieldValue.serverTimestamp(),
@@ -818,6 +1250,10 @@ class VybesRepository(
                 "memberAvatars" to allMembers.associate { it.userId to it.avatarUrl },
                 "groupChat" to true,
                 "groupName" to safeName,
+                "adminUids" to listOf(uid),
+                "isRequest" to false,
+                "requestStatus" to "ACCEPTED",
+                "requestRecipientIds" to emptyList<String>(),
                 "lastMessage" to "Created group $safeName",
                 "lastMessageSenderId" to uid,
                 "createdAt" to FieldValue.serverTimestamp(),
@@ -899,12 +1335,17 @@ class VybesRepository(
         senderAvatarUrl: String,
         type: String,
         message: String,
-        refId: String
+        refId: String,
+        notificationId: String? = null
     ) {
         val uid = auth.currentUser?.uid ?: return
         if (targetUserId == uid) return
+        // Using a deterministic notificationId makes create-only notifications idempotent under
+        // Firestore rules (allow create succeeds once; duplicate updates fail closed and are ignored).
         runCatching {
-            db.collection("users").document(targetUserId).collection("notifications").document().set(
+            val col = db.collection("users").document(targetUserId).collection("notifications")
+            val docRef = if (!notificationId.isNullOrBlank()) col.document(notificationId) else col.document()
+            docRef.set(
                 mapOf(
                     "targetUserId" to targetUserId,
                     "senderId" to uid,
@@ -934,6 +1375,7 @@ class VybesRepository(
             "authorName" to profile.displayName.ifBlank { "VYBES Creator" }.take(80),
             "authorUsername" to profile.username.ifBlank { "creator" }.take(40),
             "authorAvatarUrl" to profile.avatarUrl.take(200000),
+            "authorPrivate" to profile.privateAccount,
             "mediaUrl" to mediaUrl.take(250000),
             "mediaType" to if (mediaType == "VIDEO") "VIDEO" else "PHOTO",
             "caption" to caption.trim().take(2200),
@@ -973,5 +1415,70 @@ class VybesRepository(
     } catch (e: Exception) {
         handleFirestoreError(e, op, path)
         Result.failure(e)
+    }
+}
+
+/**
+ * Best-effort local batch synchronization of denormalized privacy flags after
+ * `public_profiles/{uid}.privateAccount` is updated.
+ * Note: For very large creator accounts, an async server-side Cloud Function fan-out
+ * should be added after live Firebase deployment is unlocked.
+ */
+internal suspend fun syncPrivacyFlags(db: FirebaseFirestore, uid: String, isPrivate: Boolean) {
+    suspend fun updateQuery(
+        collection: String,
+        field: String,
+        value: Any,
+        flagKey: String
+    ) {
+        runCatching {
+            val docs = db.collection(collection).whereEqualTo(field, value).get().await().documents
+            docs.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { doc -> batch.update(doc.reference, flagKey, isPrivate) }
+                batch.commit().await()
+            }
+        }
+    }
+    updateQuery("posts", "authorId", uid, "authorPrivate")
+    updateQuery("reels", "authorId", uid, "authorPrivate")
+    updateQuery("stories", "authorId", uid, "authorPrivate")
+    updateQuery("highlights", "ownerId", uid, "ownerPrivate")
+    updateQuery("follows", "targetId", uid, "targetPrivate")
+    runCatching {
+        val noteRef = db.collection("notes").document(uid)
+        if (noteRef.get().await().exists()) {
+            noteRef.update("authorPrivate", isPrivate).await()
+        }
+    }
+}
+
+/**
+ * Best-effort sync of denormalized `closeFriendUids` on the owner's active CLOSE_FRIENDS
+ * stories and active Note whenever the owner edits their Close Friends list.
+ */
+internal suspend fun syncCloseFriendsFlags(
+    db: FirebaseFirestore,
+    uid: String,
+    closeFriendUids: List<String>
+) {
+    val clean = closeFriendUids.filter { it.isNotBlank() && it != uid }.distinct().take(100)
+    runCatching {
+        val stories = db.collection("stories")
+            .whereEqualTo("authorId", uid)
+            .whereEqualTo("audience", "CLOSE_FRIENDS")
+            .get().await().documents
+        stories.chunked(400).forEach { chunk ->
+            val batch = db.batch()
+            chunk.forEach { doc -> batch.update(doc.reference, "closeFriendUids", clean) }
+            batch.commit().await()
+        }
+    }
+    runCatching {
+        val noteRef = db.collection("notes").document(uid)
+        val snap = noteRef.get().await()
+        if (snap.exists() && snap.getString("audience") == "CLOSE_FRIENDS") {
+            noteRef.update("closeFriendUids", clean).await()
+        }
     }
 }

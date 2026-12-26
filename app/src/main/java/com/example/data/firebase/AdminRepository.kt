@@ -45,26 +45,45 @@ class AdminRepository(private val db: FirebaseFirestore) {
 
     private val auth get() = Firebase.auth
 
-    /** Verifies whether the signed-in user holds an active server-backed admin role or custom claim. */
+    /** Verifies whether the signed-in user holds an active server-backed admin role or VYBES-namespaced custom claim. */
     suspend fun verifyAdminSession(forceRefreshToken: Boolean = false): AdminAuthSession {
         val user = auth.currentUser ?: return AdminAuthSession()
         return try {
             val tokenRes = user.getIdToken(forceRefreshToken).await()
-            val claims = tokenRes.claims
-            val claimSuper = claims["superAdmin"] == true || claims["role"] == AdminRole.SUPER_ADMIN.id
-            val claimRole = claims["role"] as? String
-            @Suppress("UNCHECKED_CAST")
-            val claimPerms = (claims["permissions"] as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+            val parsed = parseVybesClaims(tokenRes.claims)
 
-            if (claimSuper || (!claimRole.isNullOrBlank() && AdminRole.fromId(claimRole) != null)) {
+            if (parsed != null) {
+                val roleDoc = db.collection("admin_roles").document(user.uid).get().await()
+                if (roleDoc.exists()) {
+                    val existing = parseRoleRecord(roleDoc)
+                    if (!existing.isActive) {
+                        Log.w("AdminRepository", "Claim-bearing admin ${user.uid} is ${existing.status} in admin_roles; denying session.")
+                        return AdminAuthSession(isAuthorized = false, source = "ROLE_DOC_${existing.status}")
+                    }
+                    val merged = AdminRoleRecord(
+                        userId = user.uid,
+                        email = existing.email.ifBlank { user.email.orEmpty() },
+                        displayName = existing.displayName.ifBlank { user.displayName ?: user.email?.substringBefore("@").orEmpty() },
+                        role = parsed.role,
+                        customRoleId = existing.customRoleId,
+                        permissions = parsed.permissions,
+                        status = existing.status,
+                        protectedOwner = parsed.isSuperAdmin || existing.protectedOwner,
+                        mfaRequired = existing.mfaRequired,
+                        assignedBy = existing.assignedBy,
+                        assignedAt = existing.assignedAt,
+                        updatedAt = existing.updatedAt
+                    )
+                    return AdminAuthSession(isAuthorized = true, roleRecord = merged, source = "CUSTOM_CLAIM")
+                }
                 val roleRec = AdminRoleRecord(
                     userId = user.uid,
                     email = user.email.orEmpty(),
                     displayName = user.displayName ?: user.email?.substringBefore("@").orEmpty(),
-                    role = if (claimSuper) AdminRole.SUPER_ADMIN.id else claimRole.orEmpty(),
-                    permissions = if (claimSuper) AdminPermission.entries.map { it.key } else claimPerms,
+                    role = parsed.role,
+                    permissions = parsed.permissions,
                     status = "ACTIVE",
-                    protectedOwner = claimSuper
+                    protectedOwner = parsed.isSuperAdmin
                 )
                 return AdminAuthSession(isAuthorized = true, roleRecord = roleRec, source = "CUSTOM_CLAIM")
             }
@@ -81,6 +100,45 @@ class AdminRepository(private val db: FirebaseFirestore) {
         } catch (e: Exception) {
             Log.w("AdminRepository", "Admin verification returned unauthorized: ${e.message}")
             AdminAuthSession(isAuthorized = false, source = "NONE")
+        }
+    }
+
+    data class ParsedVybesClaims(
+        val role: String,
+        val isSuperAdmin: Boolean,
+        val permissions: List<String>
+    )
+
+    companion object {
+        const val CLAIM_VYBES_SUPER_ADMIN = "vybesSuperAdmin"
+        const val CLAIM_VYBES_ROLE = "vybesRole"
+        const val CLAIM_VYBES_PERMISSIONS = "vybesPermissions"
+
+        /**
+         * Strictly parses VYBES-namespaced custom claims from an ID token claims map.
+         * Deliberately ignores generic `role`, `superAdmin`, and `permissions` keys that
+         * may be set by sibling apps sharing the same Firebase Auth project.
+         */
+        fun parseVybesClaims(claims: Map<String, Any?>?): ParsedVybesClaims? {
+            if (claims == null) return null
+            val claimSuper = claims[CLAIM_VYBES_SUPER_ADMIN] as? Boolean == true
+            val rawRole = (claims[CLAIM_VYBES_ROLE] as? String)?.trim()?.uppercase().orEmpty()
+            val validRole = AdminRole.fromId(rawRole)?.id
+            val isSuper = claimSuper || validRole == AdminRole.SUPER_ADMIN.id
+            if (!isSuper && validRole == null) return null
+
+            val allowedPermKeys = AdminPermission.entries.mapTo(hashSetOf()) { it.key }
+            val rawPerms = (claims[CLAIM_VYBES_PERMISSIONS] as? List<*>)
+                ?.mapNotNull { it as? String }
+                ?.filter { it in allowedPermKeys }
+                ?.distinct()
+                .orEmpty()
+
+            return ParsedVybesClaims(
+                role = if (isSuper) AdminRole.SUPER_ADMIN.id else validRole.orEmpty(),
+                isSuperAdmin = isSuper,
+                permissions = if (isSuper) AdminPermission.entries.map { it.key } else rawPerms
+            )
         }
     }
 

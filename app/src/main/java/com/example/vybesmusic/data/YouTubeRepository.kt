@@ -260,13 +260,17 @@ class YouTubeRepository {
                 return@withContext res
             }
 
-            // 5. Race YouTube InnerTube direct audio vs JioSaavn full-song match concurrently
+            // 5. Race YouTube InnerTube direct audio vs strictly verified JioSaavn match concurrently
             val primaryWin = coroutineScope {
                 val jobs = mutableListOf(
                     async {
                         withTimeoutOrNull(6500L) {
                             val cleanQ = "${track.title} ${track.artist}".trim()
-                            val hit = searchJioSaavn(cleanQ).firstOrNull { !it.directAudioUrl.isNullOrBlank() && !isPreviewUrl(it.directAudioUrl) }
+                            val hit = searchJioSaavn(cleanQ).firstOrNull { candidate ->
+                                !candidate.directAudioUrl.isNullOrBlank() &&
+                                    !isPreviewUrl(candidate.directAudioUrl) &&
+                                    TrackMatchValidator.isStrictSameSong(track, candidate)
+                            }
                             hit?.directAudioUrl?.let { ResolvedStream(it, "Full Audio") }
                         }
                     }
@@ -301,9 +305,13 @@ class YouTubeRepository {
                 }
             }
 
-            // 7. Audius full-track fallback (always full length, never 30s previews)
+            // 7. Audius full-track fallback — ONLY accept a strictly verified matching song
             val audiusHit = withTimeoutOrNull(6000L) {
-                searchAudius("${track.title} ${track.artist}".trim()).firstOrNull { !it.directAudioUrl.isNullOrBlank() }
+                searchAudius("${track.title} ${track.artist}".trim()).firstOrNull { candidate ->
+                    !candidate.directAudioUrl.isNullOrBlank() &&
+                        !isPreviewUrl(candidate.directAudioUrl) &&
+                        TrackMatchValidator.isStrictSameSong(track, candidate)
+                }
             }
             if (audiusHit?.directAudioUrl != null && !isPreviewUrl(audiusHit.directAudioUrl)) {
                 val res = ResolvedStream(audiusHit.directAudioUrl, "Audius Full Track")
@@ -353,42 +361,38 @@ class YouTubeRepository {
 
     private fun mergeAndAttachStreams(ytList: List<MusicTrack>, saavnList: List<MusicTrack>): List<MusicTrack> {
         val result = mutableListOf<MusicTrack>()
-        val seenKeys = mutableSetOf<String>()
+        val seenIds = mutableSetOf<String>()
+        val matchedSaavnIds = mutableSetOf<String>()
 
         ytList.forEach { yt ->
-            val match = saavnList.firstOrNull { isLikelySameSong(yt, it) }
-            val enriched = if (match != null && !match.directAudioUrl.isNullOrBlank()) {
+            if (!seenIds.add(yt.stableKey)) return@forEach
+            val match = saavnList.firstOrNull {
+                !it.saavnId.isNullOrBlank() &&
+                    it.saavnId !in matchedSaavnIds &&
+                    TrackMatchValidator.isStrictSameSong(yt, it)
+            }
+            val enriched = if (match != null && !match.directAudioUrl.isNullOrBlank() && !isPreviewUrl(match.directAudioUrl)) {
+                match.saavnId?.let { matchedSaavnIds.add(it) }
                 yt.copy(
                     directAudioUrl = match.directAudioUrl,
                     saavnId = match.saavnId,
-                    durationMs = if (yt.durationMs > 0) yt.durationMs else match.durationMs,
+                    durationMs = if (yt.durationMs > 0L) yt.durationMs else match.durationMs,
                     artworkUrl = yt.artworkUrl.ifBlank { match.artworkUrl }
                 )
-            } else yt
-            val norm = normalizeTitle(enriched.title)
-            if (seenKeys.add(norm)) result.add(enriched)
+            } else {
+                // Keep pure YouTube metadata so it resolves strictly to its own videoId stream
+                yt
+            }
+            result.add(enriched)
         }
 
         saavnList.forEach { sv ->
-            val norm = normalizeTitle(sv.title)
-            if (seenKeys.add(norm)) result.add(sv)
+            if (sv.saavnId != null && sv.saavnId in matchedSaavnIds) return@forEach
+            if (!seenIds.add(sv.stableKey)) return@forEach
+            result.add(sv)
         }
         return result
     }
-
-    private fun isLikelySameSong(a: MusicTrack, b: MusicTrack): Boolean {
-        val ta = normalizeTitle(a.title)
-        val tb = normalizeTitle(b.title)
-        if (ta.isBlank() || tb.isBlank()) return false
-        return ta == tb || (ta.length >= 6 && tb.contains(ta)) || (tb.length >= 6 && ta.contains(tb))
-    }
-
-    private fun normalizeTitle(raw: String): String =
-        raw.lowercase()
-            .replace(Regex("\\([^)]*\\)|\\[[^]]*]"), "")
-            .replace(Regex("\\b(official|video|audio|lyrics|full song|music|hd|4k)\\b"), "")
-            .replace(Regex("[^a-z0-9]"), "")
-            .trim()
 
     private suspend fun searchYouTubeV3(query: String, apiKey: String): List<MusicTrack> =
         runCatching {
@@ -809,15 +813,7 @@ class YouTubeRepository {
         }.getOrDefault(emptyList())
     }
 
-    private fun isPreviewUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        return lower.contains("mp3-preview") ||
-            lower.contains("preview.mp3") ||
-            lower.contains("p.scdn.co") ||
-            lower.contains("audio-ssl.itunes.apple.com") ||
-            lower.contains("cdns-preview") ||
-            lower.contains("preview=1")
-    }
+    private fun isPreviewUrl(url: String): Boolean = TrackMatchValidator.isPreviewUrl(url)
 
     private fun encode(v: String): String = URLEncoder.encode(v, "UTF-8")
 

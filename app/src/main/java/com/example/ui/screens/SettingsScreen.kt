@@ -63,6 +63,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import com.example.data.firebase.VybesBackendFallbackPolicy
+import com.example.data.firebase.VybesFunctionsContract
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -422,34 +424,161 @@ fun SettingsScreen(
 
     if (showDeleteAccount) {
         var passwordConfirm by remember { mutableStateOf("") }
+        var deleteSharedIdentity by remember { mutableStateOf(false) }
+        var confirmPhrase by remember { mutableStateOf("") }
+        var isDeletingAccount by remember { mutableStateOf(false) }
+        val phraseMatches = confirmPhrase.trim() == "DELETE"
         AlertDialog(
-            onDismissRequest = { showDeleteAccount = false },
+            onDismissRequest = { if (!isDeletingAccount) showDeleteAccount = false },
             containerColor = ObsidianSurface,
-            title = { Text("Delete Account?", color = CoralError) },
+            title = { Text("Delete VYBES Account Data?", color = CoralError) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("This releases your username, deletes your private user profile & subcollections, and deletes your Firebase Auth login permanently.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    Text(
+                        "By default, this releases your VYBES username, removes your VYBES profile, notes, and private subcollections, and signs you out of VYBES while keeping your shared login intact for other connected apps.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("delete_shared_auth_checkbox_row")
+                    ) {
+                        androidx.compose.material3.Checkbox(
+                            checked = deleteSharedIdentity,
+                            enabled = !isDeletingAccount,
+                            onCheckedChange = {
+                                deleteSharedIdentity = it
+                                if (!it) confirmPhrase = ""
+                            },
+                            modifier = Modifier.testTag("delete_shared_auth_checkbox")
+                        )
+                        Text(
+                            "Also permanently delete my shared Firebase login across all connected apps (irreversible)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (deleteSharedIdentity) CoralError else TextSecondary
+                        )
+                    }
+                    if (deleteSharedIdentity) {
+                        OutlinedTextField(
+                            value = confirmPhrase,
+                            onValueChange = { confirmPhrase = it },
+                            enabled = !isDeletingAccount,
+                            label = { Text("Type DELETE to confirm") },
+                            colors = vybesTextFieldColors(),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("delete_shared_auth_confirm_input")
+                        )
+                    }
                     if (hasEmailProvider) {
-                        OutlinedTextField(passwordConfirm, { passwordConfirm = it }, label = { Text("Confirm Password") }, visualTransformation = PasswordVisualTransformation(), colors = vybesTextFieldColors(), singleLine = true)
+                        OutlinedTextField(
+                            value = passwordConfirm,
+                            onValueChange = { passwordConfirm = it },
+                            enabled = !isDeletingAccount,
+                            label = { Text("Confirm Password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            colors = vybesTextFieldColors(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
             },
             confirmButton = {
                 Button(
+                    enabled = !isDeletingAccount && (!deleteSharedIdentity || phraseMatches),
                     onClick = {
+                        if (isDeletingAccount) return@Button
+                        isDeletingAccount = true
                         scope.launch {
-                            socialVm.extras.deleteAccountAndData(passwordConfirm.takeIf { hasEmailProvider })
-                                .onSuccess {
-                                    showDeleteAccount = false
-                                    onAccountDeleted()
+                            try {
+                                val confirmArg = if (deleteSharedIdentity && phraseMatches) {
+                                    VybesFunctionsContract.SHARED_AUTH_DELETE_CONFIRM_PHRASE
+                                } else ""
+                                val fnRepo = socialVm.functionsRepo
+                                var shouldRunLocalFallback = fnRepo == null
+                                if (fnRepo != null) {
+                                    val serverRes = fnRepo.deleteAccountCascade(
+                                        deleteSharedAuthIdentity = deleteSharedIdentity,
+                                        confirmDeleteSharedIdentity = confirmArg
+                                    )
+                                    if (serverRes.isSuccess) {
+                                        val res = serverRes.getOrThrow()
+                                        showDeleteAccount = false
+                                        val notices = buildList {
+                                            if (res.partialFailures.isNotEmpty()) {
+                                                add("${res.partialFailures.size} cleanup step(s) failed: ${res.partialFailures.take(3).joinToString(", ")}")
+                                            }
+                                            if (res.storageCleanup == "SKIPPED_BUCKET_NOT_CONFIGURED") {
+                                                add("Storage media cleanup skipped (dedicated bucket not configured)")
+                                            }
+                                        }
+                                        if (notices.isNotEmpty()) {
+                                            socialVm.showToast(notices.joinToString(" • "))
+                                        }
+                                        runCatching { Firebase.auth.signOut() }
+                                        onAccountDeleted()
+                                        return@launch
+                                    }
+                                    val err = serverRes.exceptionOrNull()!!
+                                    if (VybesBackendFallbackPolicy.shouldFallbackForUndeployedCallable(err)) {
+                                        shouldRunLocalFallback = true
+                                    } else {
+                                        socialVm.showToast(
+                                            err.localizedMessage ?: "Could not delete account data on server."
+                                        )
+                                        return@launch
+                                    }
                                 }
-                                .onFailure { socialVm.showToast(it.localizedMessage ?: "Could not delete account (re-login may be required)") }
+                                if (shouldRunLocalFallback) {
+                                    socialVm.extras.deleteAccountAndData(
+                                        reauthPassword = passwordConfirm.takeIf { hasEmailProvider },
+                                        deleteSharedAuthIdentity = deleteSharedIdentity,
+                                        confirmationPhrase = confirmArg
+                                    )
+                                        .onSuccess { result ->
+                                            showDeleteAccount = false
+                                            if (result.partialFailures.isNotEmpty()) {
+                                                socialVm.showToast(
+                                                    "Signed out, but ${result.partialFailures.size} cleanup step(s) failed: ${result.partialFailures.take(3).joinToString(", ")}"
+                                                )
+                                            }
+                                            onAccountDeleted()
+                                        }
+                                        .onFailure {
+                                            socialVm.showToast(
+                                                it.localizedMessage ?: "Could not delete account data (re-login may be required)"
+                                            )
+                                        }
+                                }
+                            } finally {
+                                isDeletingAccount = false
+                            }
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = CoralError)
-                ) { Text("Delete Forever", fontWeight = FontWeight.Bold) }
+                    colors = ButtonDefaults.buttonColors(containerColor = CoralError),
+                    modifier = Modifier.testTag("delete_account_confirm_button")
+                ) {
+                    Text(
+                        when {
+                            isDeletingAccount -> "Deleting…"
+                            deleteSharedIdentity -> "Delete All Forever"
+                            else -> "Delete VYBES Data"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             },
-            dismissButton = { TextButton(onClick = { showDeleteAccount = false }) { Text("Cancel", color = TextSecondary) } }
+            dismissButton = {
+                TextButton(
+                    enabled = !isDeletingAccount,
+                    onClick = { showDeleteAccount = false },
+                    modifier = Modifier.testTag("delete_account_cancel_button")
+                ) { Text("Cancel", color = TextSecondary) }
+            }
         )
     }
 

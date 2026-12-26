@@ -1,5 +1,9 @@
 package com.example.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -78,28 +82,43 @@ import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.example.call.CallActivity
+import com.example.call.CallEnginePermissions
+import com.example.call.CallInitiationGuard
+import com.example.call.FirestoreCallHistoryRepository
+import com.example.call.VybesCallFunctionsClient
+import com.example.call.VybesCallRuntime
 import com.example.data.firebase.AdminRepository
+import com.example.data.firebase.VybesStorageRepository
+import com.example.data.firebase.VybesStorageRules
 import com.example.data.firebase.signOutUser
+import com.example.data.model.BroadcastChannel
+import com.example.data.model.CallType
 import com.example.data.model.Conversation
 import com.example.data.model.Playlist
 import com.example.data.model.Post
 import com.example.data.model.PublicProfile
 import com.example.data.model.Reel
 import com.example.data.model.Story
+import com.example.data.model.UiState
 import com.example.data.model.VybesTrack
 import com.example.music.MusicPlayerController
 import com.example.music.TrackDownloadManager
+import com.example.ui.call.CallHistoryScreen
 import com.example.ui.components.AddToPlaylistSheet
 import com.example.ui.components.CommentsSheet
 import com.example.ui.components.EditPostDialog
 import com.example.ui.components.EditProfileSheet
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.NowPlayingSheet
+import com.example.ui.components.PostDetailOverlay
 import com.example.ui.components.ReportDialog
 import com.example.ui.components.ShareToDmSheet
 import com.example.ui.components.vybesTextFieldColors
+import com.example.ui.screens.BroadcastChannelsScreen
 import com.example.ui.screens.CreateMode
 import com.example.ui.screens.CreateScreen
+import com.example.ui.screens.CreatorInsightsScreen
 import com.example.ui.screens.ExploreScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LegalDocumentType
@@ -110,7 +129,9 @@ import com.example.ui.screens.PlaylistDetailScreen
 import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.ReelsScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.StoryArchiveScreen
 import com.example.ui.screens.StoryViewerScreen
+import com.example.util.VybesDeepLink
 import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ElectricPurpleBright
 import com.example.ui.theme.GlassBorder
@@ -130,7 +151,9 @@ import com.example.ui.viewmodel.MusicDiscoveryViewModel
 import com.example.ui.viewmodel.SocialViewModel
 import com.example.util.LocalPreferencesStore
 import com.example.util.MediaUtils
+import com.example.util.NotificationDestination
 import com.example.util.VybesFcmTokenManager
+import com.example.util.resolveNotificationDestination
 import com.example.vybesmusic.playback.YouTubePlayerController
 import com.example.vybesmusic.ui.VybesMusicHost
 import kotlinx.coroutines.delay
@@ -168,6 +191,10 @@ fun VybesApp(
     socialVm: SocialViewModel,
     musicVm: MusicDiscoveryViewModel,
     playerController: MusicPlayerController,
+    pendingNotificationLink: com.example.NotificationDeepLink? = null,
+    onNotificationLinkConsumed: () -> Unit = {},
+    pendingAppLink: com.example.AppLinkEvent? = null,
+    onAppLinkConsumed: () -> Unit = {},
     onSignedOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -189,6 +216,11 @@ fun VybesApp(
     val likedIds by socialVm.likedTrackIds.collectAsState()
     val downloads by socialVm.downloads.collectAsState()
     val playlists by socialVm.playlists.collectAsState()
+    val publicPlaylists by socialVm.publicPlaylists.collectAsState()
+    val stories by socialVm.stories.collectAsState()
+    val postsState by socialVm.postsState.collectAsState()
+    val reelsState by socialVm.reelsState.collectAsState()
+    val followingIds by socialVm.followingIds.collectAsState()
     val conversations by socialVm.conversations.collectAsState()
     val profiles by socialVm.allProfiles.collectAsState()
     val toastMsg by socialVm.toastMessage.collectAsState()
@@ -202,6 +234,9 @@ fun VybesApp(
     LaunchedEffect(Unit) {
         playerController.setOnTrackPlayedListener { track ->
             socialVm.onTrackPlayed(track)
+        }
+        playerController.onStartExternalPause = {
+            YouTubePlayerController.getInstance(context).pauseForExternalMedia()
         }
         socialVm.extras.recordLoginSession("1.0")
     }
@@ -263,16 +298,150 @@ fun VybesApp(
     // Full-screen / overlay modals
     var showNowPlaying by remember { mutableStateOf(false) }
     var showReels by remember { mutableStateOf(false) }
+    var activeReelId by remember { mutableStateOf<String?>(null) }
+    var detailPost by remember { mutableStateOf<Post?>(null) }
     var showMessages by remember { mutableStateOf(false) }
     var activeConversationId by remember { mutableStateOf<String?>(null) }
     var showNotifications by remember { mutableStateOf(false) }
     var activeStory by remember { mutableStateOf<Story?>(null) }
     var activePlaylistId by remember { mutableStateOf<String?>(null) }
-    val activePlaylist = playlists.firstOrNull { it.id == activePlaylistId }
+    var fetchedPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    val localPlaylist = remember(activePlaylistId, playlists, publicPlaylists) {
+        if (activePlaylistId == null) null
+        else (playlists + publicPlaylists).firstOrNull { it.id == activePlaylistId }
+    }
+    val activePlaylist = localPlaylist ?: fetchedPlaylist?.takeIf { it.id == activePlaylistId }
     var viewedCreatorProfile by remember { mutableStateOf<PublicProfile?>(null) }
     var showSettings by remember { mutableStateOf(false) }
+    var showStoryArchive by remember { mutableStateOf(false) }
+    var showCreatorInsights by remember { mutableStateOf(false) }
+    var showChannels by remember { mutableStateOf(false) }
+    var activeChannel by remember { mutableStateOf<BroadcastChannel?>(null) }
     var showAdminDashboard by remember { mutableStateOf(false) }
+    var showCallHistory by remember { mutableStateOf(false) }
+    var callStartInFlight by remember { mutableStateOf(false) }
     var activeLegalDoc by remember { mutableStateOf<LegalDocumentType?>(null) }
+
+    val blockedSet = privateUser?.blockedUids.orEmpty().toSet()
+    val visibleStories = remember(stories, blockedSet, followingIds, socialVm.currentUserId) {
+        stories.filter { story ->
+            story.authorId !in blockedSet && (
+                story.authorId == socialVm.currentUserId ||
+                    story.audience == "PUBLIC" ||
+                    story.audience == "EVERYONE" ||
+                    (story.audience == "FOLLOWERS" && story.authorId in followingIds) ||
+                    (story.audience == "CLOSE_FRIENDS" && socialVm.currentUserId in story.closeFriendUids)
+                )
+        }
+    }
+    val availablePosts = (postsState as? UiState.Success)?.data.orEmpty()
+    val availableReels = (reelsState as? UiState.Success)?.data.orEmpty()
+
+    // Fallback Firestore fetch when opening a shared playlist not present in local state
+    LaunchedEffect(activePlaylistId, localPlaylist) {
+        val id = activePlaylistId
+        if (id.isNullOrBlank()) {
+            fetchedPlaylist = null
+            return@LaunchedEffect
+        }
+        if (localPlaylist != null) {
+            fetchedPlaylist = null
+            return@LaunchedEffect
+        }
+        socialVm.repository.fetchPlaylistById(id)
+            .onSuccess { fetched ->
+                if (activePlaylistId == id) {
+                    if (fetched != null) {
+                        fetchedPlaylist = fetched
+                    } else {
+                        fetchedPlaylist = null
+                        activePlaylistId = null
+                        socialVm.showToast("This playlist was deleted or is no longer available.")
+                    }
+                }
+            }
+            .onFailure {
+                if (activePlaylistId == id) {
+                    fetchedPlaylist = null
+                    activePlaylistId = null
+                    socialVm.showToast("This playlist is private or unavailable.")
+                }
+            }
+    }
+
+    LaunchedEffect(pendingNotificationLink?.eventId) {
+        val link = pendingNotificationLink ?: return@LaunchedEffect
+        when (link.type) {
+            "MESSAGE", "REQUEST" -> {
+                activeConversationId = link.refId.takeIf { it.isNotBlank() }
+                showMessages = true
+            }
+            "CALL_HISTORY" -> {
+                showCallHistory = true
+            }
+            "TEAM_INVITE", "SECURITY" -> {
+                showSettings = true
+            }
+            "ANNOUNCEMENT" -> {
+                currentTab = VybesTab.HOME
+            }
+            else -> {
+                showNotifications = true
+            }
+        }
+        onNotificationLinkConsumed()
+    }
+
+    fun handleDeepLink(link: VybesDeepLink) {
+        scope.launch {
+            when (link) {
+                is VybesDeepLink.Profile -> {
+                    val found = profiles.firstOrNull {
+                        it.userId == link.identifier || it.username.equals(link.identifier, ignoreCase = true)
+                    } ?: socialVm.phase24.fetchProfileByIdentifier(link.identifier).getOrNull()
+                    if (found == null) {
+                        socialVm.showToast("Profile unavailable or deleted.")
+                    } else if (found.userId == socialVm.currentUserId) {
+                        viewedCreatorProfile = null
+                        currentTab = VybesTab.PROFILE
+                    } else {
+                        viewedCreatorProfile = found
+                    }
+                }
+                is VybesDeepLink.PostDetail -> {
+                    val found = availablePosts.firstOrNull { it.id == link.postId }
+                        ?: socialVm.phase24.fetchPostById(link.postId).getOrNull()
+                    if (found != null) detailPost = found
+                    else socialVm.showToast("Post unavailable, private, or deleted.")
+                }
+                is VybesDeepLink.ReelDetail -> {
+                    val found = availableReels.firstOrNull { it.id == link.reelId }
+                        ?: socialVm.phase24.fetchReelById(link.reelId).getOrNull()
+                    if (found != null) {
+                        activeReelId = found.id
+                        showReels = true
+                    } else {
+                        socialVm.showToast("Reel unavailable, private, or deleted.")
+                    }
+                }
+                is VybesDeepLink.ChannelDetail -> {
+                    val found = socialVm.phase24.fetchChannelById(link.channelId).getOrNull()
+                    if (found != null && !found.deleted) {
+                        activeChannel = found
+                        showChannels = true
+                    } else {
+                        socialVm.showToast("Channel unavailable or deleted.")
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(pendingAppLink?.eventId) {
+        val evt = pendingAppLink ?: return@LaunchedEffect
+        handleDeepLink(evt.link)
+        onAppLinkConsumed()
+    }
 
     // Bottom sheets / dialogs
     var commentsPost by remember { mutableStateOf<Post?>(null) }
@@ -283,24 +452,33 @@ fun VybesApp(
     var shareTarget by remember { mutableStateOf<ShareTarget?>(null) }
     var showEditProfile by remember { mutableStateOf(false) }
     var pendingAvatarUrl by remember { mutableStateOf<String?>(null) }
+    var pendingAvatarUri by remember { mutableStateOf<Uri?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var downloadingTrackId by remember { mutableStateOf<String?>(null) }
+    val storageRepo = remember(context) { VybesStorageRepository(context) }
 
     val avatarPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                MediaUtils.compressUriToDataUrl(context, uri, maxDimension = 320, quality = 65)
-                    .onSuccess { pendingAvatarUrl = it }
-                    .onFailure { socialVm.showToast("Could not load avatar photo") }
+            val (mime, size) = storageRepo.inspectUri(uri)
+            VybesStorageRules.validateUploadSpec(
+                VybesStorageRules.MediaCategory.AVATAR,
+                mime,
+                size.coerceAtLeast(0L)
+            ).onSuccess {
+                pendingAvatarUri = uri
+                pendingAvatarUrl = uri.toString()
+            }.onFailure { err ->
+                socialVm.showToast(err.message ?: "Selected avatar image is not supported")
             }
         }
     }
 
-    val anyOverlayOpen = showNowPlaying || showReels || showMessages || showNotifications ||
+    val anyOverlayOpen = showNowPlaying || showReels || detailPost != null || showMessages || showNotifications ||
         activeStory != null || activePlaylist != null || viewedCreatorProfile != null ||
-        showSettings || showAdminDashboard || activeLegalDoc != null
+        showSettings || showStoryArchive || showCreatorInsights || showChannels ||
+        showAdminDashboard || showCallHistory || activeLegalDoc != null
 
     if (currentTab != VybesTab.HOME && !anyOverlayOpen) {
         BackHandler { currentTab = VybesTab.HOME }
@@ -345,6 +523,114 @@ fun VybesApp(
             }.onFailure {
                 socialVm.showToast(it.localizedMessage ?: "Couldn't start conversation")
             }
+        }
+    }
+
+    fun startCallFromConversation(
+        conversation: Conversation,
+        callType: CallType,
+        peerName: String,
+        peerUsername: String,
+        peerAvatarUrl: String
+    ) {
+        if (callStartInFlight) return
+        val otherUid = if (!conversation.groupChat) {
+            conversation.memberUids.firstOrNull { it != socialVm.currentUserId }
+        } else null
+        val otherProfile = otherUid?.let { uid -> profiles.firstOrNull { it.userId == uid } }
+        val peerPrivateNotFollowing = !conversation.groupChat &&
+            otherProfile?.privateAccount == true &&
+            otherUid != null &&
+            otherUid !in followingIds
+        val decision = CallInitiationGuard.validateConversationCall(
+            currentUid = socialVm.currentUserId,
+            callerSuspended = myProfile?.suspended == true,
+            callerBlockedUids = blockedSet,
+            conversation = conversation,
+            peerProfile = otherProfile,
+            peerPrivateAndNotFollowing = peerPrivateNotFollowing
+        )
+        if (!decision.allowed) {
+            socialVm.showToast(decision.denyMessage ?: "Unable to start call.")
+            return
+        }
+        callStartInFlight = true
+        scope.launch {
+            try {
+                val client = VybesCallFunctionsClient(context)
+                val result = client.initiateCall(conversation.id, callType).getOrElse { err ->
+                    socialVm.showToast(err.message ?: "Unable to start call.")
+                    return@launch
+                }
+                val permissions = CallEnginePermissions(
+                    hasRecordAudio = ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED,
+                    hasCamera = ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                )
+                playerController.pauseForExternalMedia()
+                VybesCallRuntime.sessionController(context).attachInitiatedOutgoingCall(
+                    result = result,
+                    peerName = peerName,
+                    peerUsername = peerUsername,
+                    peerAvatarUrl = peerAvatarUrl,
+                    groupMemberCount = conversation.memberUids.size,
+                    permissions = permissions
+                )
+                context.startActivity(
+                    CallActivity.createOutgoingIntent(
+                        context = context,
+                        callId = result.callId,
+                        conversationId = result.conversationId,
+                        callType = result.callType,
+                        mode = result.mode
+                    )
+                )
+            } finally {
+                callStartInFlight = false
+            }
+        }
+    }
+
+    fun startCallFromProfile(other: PublicProfile, callType: CallType) {
+        if (callStartInFlight) return
+        val decision = CallInitiationGuard.validateProfileCall(
+            currentUid = socialVm.currentUserId,
+            callerSuspended = myProfile?.suspended == true,
+            callerBlockedUids = blockedSet,
+            target = other,
+            isFollowing = other.userId in followingIds
+        )
+        if (!decision.allowed) {
+            socialVm.showToast(decision.denyMessage ?: "Unable to start call.")
+            return
+        }
+        scope.launch {
+            val convId = socialVm.repository.createOrOpenDirectChat(
+                socialVm.currentProfileFallback(),
+                other
+            ).getOrElse { err ->
+                socialVm.showToast(err.localizedMessage ?: "Couldn't open chat for calling")
+                return@launch
+            }
+            val conv = conversations.firstOrNull { it.id == convId }
+                ?: Conversation(
+                    id = convId,
+                    memberUids = listOf(socialVm.currentUserId, other.userId),
+                    memberNames = mapOf(other.userId to other.displayName),
+                    memberAvatars = mapOf(other.userId to other.avatarUrl),
+                    groupChat = false,
+                    requestStatus = "ACCEPTED"
+                )
+            startCallFromConversation(
+                conversation = conv,
+                callType = callType,
+                peerName = other.displayName,
+                peerUsername = other.username,
+                peerAvatarUrl = other.avatarUrl
+            )
         }
     }
 
@@ -485,9 +771,11 @@ fun VybesApp(
                                         )
                                     },
                                     onSharePost = { shareTarget = ShareTarget.PostItem(it) },
+                                    onRestrictUser = { uid -> toggleUserSafetyList("restrictedUids", uid, "Restricted accounts") },
                                     onMuteUser = { uid -> toggleUserSafetyList("mutedUids", uid, "Muted accounts") },
                                     onBlockUser = { uid -> toggleUserSafetyList("blockedUids", uid, "Blocked accounts") },
                                     onPlayTrack = { t -> playAndSync(t) },
+                                    onPauseMusicForVideo = { playerController.pauseForExternalMedia() },
                                     onOpenCreate = {
                                         createMode = CreateMode.POST
                                         currentTab = VybesTab.CREATE
@@ -517,7 +805,15 @@ fun VybesApp(
                                     initialQuery = exploreQuery,
                                     bottomPadding = contentPadding,
                                     onPlayTrack = { t, q -> playAndSync(t, q) },
-                                    onOpenReels = { showReels = true },
+                                    onOpenReels = {
+                                        activeReelId = null
+                                        showReels = true
+                                    },
+                                    onOpenReel = { reelId ->
+                                        activeReelId = reelId
+                                        showReels = true
+                                    },
+                                    onOpenPost = { post -> detailPost = post },
                                     onOpenPlaylist = { activePlaylistId = it.id },
                                     onOpenCreatorProfile = { profile ->
                                         if (profile.userId == socialVm.currentUserId) {
@@ -563,6 +859,13 @@ fun VybesApp(
                                         createMode = CreateMode.POST
                                         currentTab = VybesTab.CREATE
                                     },
+                                    onOpenStoryArchive = { showStoryArchive = true },
+                                    onOpenInsights = { showCreatorInsights = true },
+                                    onOpenChannels = {
+                                        activeChannel = null
+                                        showChannels = true
+                                    },
+                                    onOpenDeepLink = { handleDeepLink(it) },
                                     onSelectProfile = { profile ->
                                         if (profile.userId != socialVm.currentUserId) {
                                             viewedCreatorProfile = profile
@@ -619,6 +922,7 @@ fun VybesApp(
                     socialVm = socialVm,
                     playerState = playerState,
                     bottomPadding = PaddingValues(bottom = 12.dp),
+                    initialReelId = activeReelId,
                     onOpenComments = { commentsReel = it },
                     onShareReel = { shareTarget = ShareTarget.ReelItem(it) },
                     onReportReel = { reel ->
@@ -631,11 +935,57 @@ fun VybesApp(
                     onPlayTrack = { t -> playAndSync(t) },
                     onPauseMusicForVideo = { playerController.pauseForExternalMedia() },
                     onOpenCreateReel = {
+                        activeReelId = null
                         showReels = false
                         createMode = CreateMode.REEL
                         currentTab = VybesTab.CREATE
                     },
-                    onDismiss = { showReels = false }
+                    onDismiss = {
+                        activeReelId = null
+                        showReels = false
+                    }
+                )
+            }
+
+            detailPost?.let { post ->
+                PostDetailOverlay(
+                    post = post,
+                    socialVm = socialVm,
+                    playerState = playerState,
+                    onOpenComments = { commentsPost = it },
+                    onEditPost = { editPostTarget = it },
+                    onReportPost = { target ->
+                        reportTarget = ReportTarget(
+                            targetType = "POST",
+                            targetId = target.id,
+                            title = "Report Post"
+                        )
+                    },
+                    onSharePost = { shareTarget = ShareTarget.PostItem(it) },
+                    onRestrictUser = { uid -> toggleUserSafetyList("restrictedUids", uid, "Restricted accounts") },
+                    onMuteUser = { uid -> toggleUserSafetyList("mutedUids", uid, "Muted accounts") },
+                    onBlockUser = { uid -> toggleUserSafetyList("blockedUids", uid, "Blocked accounts") },
+                    onPlayTrack = { t -> playAndSync(t) },
+                    onPauseMusicForVideo = { playerController.pauseForExternalMedia() },
+                    onHashtagClick = { tag ->
+                        exploreQuery = "#$tag"
+                        currentTab = VybesTab.EXPLORE
+                    },
+                    onMentionClick = { username ->
+                        val clean = username.trim().removePrefix("@").lowercase()
+                        val matched = profiles.firstOrNull { it.username.lowercase() == clean }
+                        if (matched != null) {
+                            if (matched.userId == socialVm.currentUserId) {
+                                currentTab = VybesTab.PROFILE
+                            } else {
+                                viewedCreatorProfile = matched
+                            }
+                        } else {
+                            exploreQuery = "@$clean"
+                            currentTab = VybesTab.EXPLORE
+                        }
+                    },
+                    onDismiss = { detailPost = null }
                 )
             }
 
@@ -656,7 +1006,9 @@ fun VybesApp(
                             createMode = CreateMode.POST
                             currentTab = VybesTab.CREATE
                         },
+                        onOpenDeepLink = { handleDeepLink(it) },
                         onMessageCreator = { other -> openDirectChatWith(other) },
+                        onCallCreator = { other, callType -> startCallFromProfile(other, callType) },
                         onSelectProfile = { profile ->
                             if (profile.userId == socialVm.currentUserId) {
                                 viewedCreatorProfile = null
@@ -687,6 +1039,72 @@ fun VybesApp(
                 NotificationsScreen(
                     socialVm = socialVm,
                     onOpenSettings = { showSettings = true },
+                    onOpenNotification = { item ->
+                        val dest = resolveNotificationDestination(
+                            item = item,
+                            availablePostIds = availablePosts.map { it.id }.toSet(),
+                            availableReelIds = availableReels.map { it.id }.toSet(),
+                            activeStoryIds = visibleStories.map { it.id }.toSet(),
+                            availableProfileIds = profiles.map { it.userId }.toSet(),
+                            availableConversationIds = conversations.map { it.id }.toSet()
+                        )
+                        when (dest) {
+                            is NotificationDestination.PostDetail -> {
+                                val target = availablePosts.firstOrNull { it.id == dest.postId }
+                                if (target != null) {
+                                    showNotifications = false
+                                    detailPost = target
+                                } else {
+                                    socialVm.showToast("This post was deleted or is no longer accessible.")
+                                }
+                            }
+                            is NotificationDestination.ReelDetail -> {
+                                showNotifications = false
+                                activeReelId = dest.reelId
+                                showReels = true
+                            }
+                            is NotificationDestination.StoryDetail -> {
+                                val target = visibleStories.firstOrNull { it.id == dest.storyId }
+                                if (target != null) {
+                                    showNotifications = false
+                                    activeStory = target
+                                } else {
+                                    socialVm.showToast("This story has expired or is no longer available.")
+                                }
+                            }
+                            is NotificationDestination.UserProfile -> {
+                                if (dest.userId == socialVm.currentUserId) {
+                                    showNotifications = false
+                                    currentTab = VybesTab.PROFILE
+                                } else {
+                                    val profile = profiles.firstOrNull { it.userId == dest.userId }
+                                    if (profile != null) {
+                                        showNotifications = false
+                                        viewedCreatorProfile = profile
+                                    } else {
+                                        socialVm.showToast("This profile is no longer available.")
+                                    }
+                                }
+                            }
+                            is NotificationDestination.FollowRequests -> {
+                                showNotifications = false
+                                currentTab = VybesTab.PROFILE
+                                socialVm.showToast("Review pending follow requests on your profile.")
+                            }
+                            is NotificationDestination.ConversationThread -> {
+                                showNotifications = false
+                                activeConversationId = dest.conversationId.takeIf { it.isNotBlank() }
+                                showMessages = true
+                            }
+                            is NotificationDestination.PlaylistDetail -> {
+                                showNotifications = false
+                                activePlaylistId = dest.playlistId
+                            }
+                            is NotificationDestination.Unavailable -> {
+                                socialVm.showToast(dest.reason)
+                            }
+                        }
+                    },
                     onDismiss = { showNotifications = false }
                 )
             }
@@ -700,6 +1118,26 @@ fun VybesApp(
                         showMessages = false
                         showNowPlaying = true
                     },
+                    onOpenPlaylist = { playlistId, _ ->
+                        if (playlistId.isBlank()) {
+                            socialVm.showToast("This playlist is unavailable.")
+                        } else {
+                            showMessages = false
+                            activePlaylistId = playlistId
+                        }
+                    },
+                    onOpenChannels = {
+                        showMessages = false
+                        activeChannel = null
+                        showChannels = true
+                    },
+                    onOpenCallHistory = {
+                        showCallHistory = true
+                    },
+                    onStartCall = { conversation, callType, peerName, peerUsername, peerAvatarUrl ->
+                        startCallFromConversation(conversation, callType, peerName, peerUsername, peerAvatarUrl)
+                    },
+                    onPauseMusicForMedia = { playerController.pauseForExternalMedia() },
                     onDismiss = { showMessages = false }
                 )
             }
@@ -707,6 +1145,7 @@ fun VybesApp(
             activeStory?.let { story ->
                 StoryViewerScreen(
                     story = story,
+                    stories = visibleStories,
                     socialVm = socialVm,
                     isPlayingAttached = playerState.currentTrack?.trackId == story.attachedTrackId && playerState.isPlaying,
                     onPlayAttached = { playAndSync(it) },
@@ -784,6 +1223,61 @@ fun VybesApp(
                 )
             }
 
+            if (showStoryArchive) {
+                StoryArchiveScreen(
+                    socialVm = socialVm,
+                    onDismiss = { showStoryArchive = false }
+                )
+            }
+
+            if (showCallHistory) {
+                val historyRepo = remember(socialVm.currentUserId) {
+                    FirestoreCallHistoryRepository(context)
+                }
+                CallHistoryScreen(
+                    dataSource = historyRepo,
+                    onCallBack = { conversationId, callType, peerName, peerAvatarUrl, _ ->
+                        val targetConv = conversations.firstOrNull { it.id == conversationId }
+                        if (targetConv == null) {
+                            socialVm.showToast("This conversation is no longer available.")
+                        } else {
+                            val otherUid = if (!targetConv.groupChat) {
+                                targetConv.memberUids.firstOrNull { it != socialVm.currentUserId }
+                            } else null
+                            val otherProfile = otherUid?.let { uid -> profiles.firstOrNull { it.userId == uid } }
+                            showCallHistory = false
+                            startCallFromConversation(
+                                conversation = targetConv,
+                                callType = callType,
+                                peerName = peerName.ifBlank { targetConv.displayTitle(socialVm.currentUserId) },
+                                peerUsername = otherProfile?.username.orEmpty(),
+                                peerAvatarUrl = peerAvatarUrl.ifBlank { targetConv.displayAvatar(socialVm.currentUserId) }
+                            )
+                        }
+                    },
+                    onDismiss = { showCallHistory = false }
+                )
+            }
+
+            if (showCreatorInsights) {
+                CreatorInsightsScreen(
+                    socialVm = socialVm,
+                    onDismiss = { showCreatorInsights = false }
+                )
+            }
+
+            if (showChannels) {
+                BroadcastChannelsScreen(
+                    socialVm = socialVm,
+                    initialChannel = activeChannel,
+                    onPlayTrack = { t -> playAndSync(t) },
+                    onDismiss = {
+                        activeChannel = null
+                        showChannels = false
+                    }
+                )
+            }
+
             if (showAdminDashboard) {
                 AdminDashboardScreen(
                     adminVm = adminVm,
@@ -803,14 +1297,32 @@ fun VybesApp(
     // Modal Bottom Sheets & Dialogs
     commentsPost?.let { post ->
         val comments by remember(post.id) { socialVm.observePostComments(post.id) }.collectAsState(initial = emptyList())
+        val commentsPage by socialVm.pagination.commentsPage.state.collectAsState()
+        val likedCommentIds by socialVm.pagination.likedCommentIds.collectAsState()
         val isOwner = post.authorId == socialVm.currentUserId
+        LaunchedEffect(post.id) {
+            socialVm.pagination.openCommentsPage("posts", post.id)
+        }
+        val mergedComments = remember(comments, commentsPage.items) {
+            com.example.data.model.PaginationLogic.mergeUniquePage(
+                existing = commentsPage.items,
+                incoming = comments,
+                replaceExisting = false,
+                keySelector = { it.id }
+            )
+        }
         CommentsSheet(
             title = "Comments",
-            comments = comments,
+            comments = mergedComments,
             currentUid = socialVm.currentUserId,
             isContentOwner = isOwner,
             hiddenWords = privateUser?.hiddenWords.orEmpty(),
-            onSendComment = { text -> socialVm.addPostComment(post, text) },
+            likedCommentIds = likedCommentIds,
+            hasMoreComments = commentsPage.hasMore,
+            isLoadingMoreComments = commentsPage.isLoadingMore,
+            onLoadMoreComments = { socialVm.pagination.loadMoreComments() },
+            onSendComment = { text, parent -> socialVm.addPostComment(post, text, parent) },
+            onToggleLikeComment = { comment -> socialVm.toggleCommentLike("posts", post.id, comment) },
             onDeleteComment = { comment ->
                 scope.launch {
                     socialVm.extras.deletePostComment(post, comment.id)
@@ -827,19 +1339,53 @@ fun VybesApp(
                         .onFailure { socialVm.showToast(it.localizedMessage ?: "Couldn't update comment") }
                 }
             },
+            onReportComment = { comment ->
+                reportTarget = ReportTarget(
+                    targetType = "COMMENT",
+                    targetId = "posts/${post.id}/comments/${comment.id}",
+                    title = "Report Comment"
+                )
+            },
             onDismiss = { commentsPost = null }
         )
     }
 
     commentsReel?.let { reel ->
         val comments by remember(reel.id) { socialVm.observeReelComments(reel.id) }.collectAsState(initial = emptyList())
+        val commentsPage by socialVm.pagination.commentsPage.state.collectAsState()
+        val likedCommentIds by socialVm.pagination.likedCommentIds.collectAsState()
+        LaunchedEffect(reel.id) {
+            socialVm.pagination.openCommentsPage("reels", reel.id)
+        }
+        val mergedComments = remember(comments, commentsPage.items) {
+            com.example.data.model.PaginationLogic.mergeUniquePage(
+                existing = commentsPage.items,
+                incoming = comments,
+                replaceExisting = false,
+                keySelector = { it.id }
+            )
+        }
         CommentsSheet(
             title = "Reel Comments",
-            comments = comments,
+            comments = mergedComments,
             currentUid = socialVm.currentUserId,
             isContentOwner = reel.authorId == socialVm.currentUserId,
             hiddenWords = privateUser?.hiddenWords.orEmpty(),
-            onSendComment = { text -> socialVm.addReelComment(reel, text) },
+            likedCommentIds = likedCommentIds,
+            hasMoreComments = commentsPage.hasMore,
+            isLoadingMoreComments = commentsPage.isLoadingMore,
+            onLoadMoreComments = { socialVm.pagination.loadMoreComments() },
+            onSendComment = { text, parent -> socialVm.addReelComment(reel, text, parent) },
+            onToggleLikeComment = { comment -> socialVm.toggleCommentLike("reels", reel.id, comment) },
+            onDeleteComment = { comment -> socialVm.deleteReelComment(reel.id, comment.id) },
+            onToggleHideComment = { comment -> socialVm.toggleHideReelComment(reel.id, comment) },
+            onReportComment = { comment ->
+                reportTarget = ReportTarget(
+                    targetType = "COMMENT",
+                    targetId = "reels/${reel.id}/comments/${comment.id}",
+                    title = "Report Comment"
+                )
+            },
             onDismiss = { commentsReel = null }
         )
     }
@@ -949,13 +1495,37 @@ fun VybesApp(
             },
             pendingAvatarUrl = pendingAvatarUrl,
             onSave = { name, username, bio, website, avatar ->
+                val pickedUri = pendingAvatarUri
                 scope.launch {
-                    socialVm.extras.updateExtendedProfile(name, username, bio, website, avatar)
-                        .onSuccess { socialVm.showToast("Profile updated") }
-                        .onFailure { socialVm.showToast(it.localizedMessage ?: "Failed to update profile") }
+                    var uploadedAvatar: VybesStorageRules.UploadedMedia? = null
+                    val finalAvatar = if (pickedUri != null) {
+                        storageRepo.uploadAndAwait(
+                            uri = pickedUri,
+                            category = VybesStorageRules.MediaCategory.AVATAR
+                        ).getOrElse { err ->
+                            socialVm.showToast(err.message ?: "Failed to upload avatar")
+                            return@launch
+                        }.also { uploadedAvatar = it }.downloadUrl
+                    } else {
+                        avatar
+                    }
+                    socialVm.extras.updateExtendedProfile(name, username, bio, website, finalAvatar)
+                        .onSuccess {
+                            pendingAvatarUri = null
+                            pendingAvatarUrl = null
+                            socialVm.showToast("Profile updated")
+                        }
+                        .onFailure {
+                            uploadedAvatar?.let { up -> storageRepo.deleteObject(up.storagePath) }
+                            socialVm.showToast(it.localizedMessage ?: "Failed to update profile")
+                        }
                 }
             },
-            onDismiss = { showEditProfile = false }
+            onDismiss = {
+                pendingAvatarUri = null
+                pendingAvatarUrl = null
+                showEditProfile = false
+            }
         )
     }
 

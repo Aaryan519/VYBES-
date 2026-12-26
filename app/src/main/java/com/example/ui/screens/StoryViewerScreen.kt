@@ -5,6 +5,8 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,36 +46,51 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.example.data.model.Conversation
+import com.example.data.model.PublicProfile
 import com.example.data.model.Story
+import com.example.data.model.StorySticker
+import com.example.data.model.StoryStickerResponse
+import com.example.data.model.StoryStickerStats
 import com.example.data.model.StoryViewer
 import com.example.data.model.VybesTrack
 import com.example.ui.components.AttachedTrackPill
 import com.example.ui.components.CreateHighlightDialog
+import com.example.ui.components.StoryStickerResponsesSheet
+import com.example.ui.components.StoryStickersOverlay
 import com.example.ui.components.vybesTextFieldColors
 import com.example.ui.theme.CoralError
-import com.example.ui.theme.ElectricPurple
 import com.example.ui.theme.ElectricPurpleBright
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.MidnightBlack
@@ -85,14 +103,20 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VybesAvatar
 import com.example.ui.viewmodel.SocialViewModel
 import com.example.util.MediaUtils
+import com.example.util.StoryViewerDeck
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import androidx.compose.runtime.rememberCoroutineScope
+
+private const val PHOTO_STORY_DURATION_MS = 5_000L
+private const val STORY_TICK_MS = 50L
 
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StoryViewerScreen(
     story: Story,
+    stories: List<Story> = listOf(story),
     socialVm: SocialViewModel,
     isPlayingAttached: Boolean,
     onPlayAttached: (VybesTrack) -> Unit,
@@ -101,54 +125,274 @@ fun StoryViewerScreen(
 ) {
     BackHandler(onBack = onDismiss)
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val isMine = story.authorId == socialVm.currentUserId
-    var replyText by remember { mutableStateOf("") }
+
+    var deck by remember(story.id, stories) {
+        val candidateList = if (stories.any { it.id == story.id }) stories else listOf(story) + stories
+        mutableStateOf(
+            StoryViewerDeck.build(
+                stories = candidateList,
+                initialStoryId = story.id,
+                currentUid = socialVm.currentUserId
+            )
+        )
+    }
+
+    val activeStory = deck.currentStory
+    if (activeStory == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MidnightBlack)
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Text(
+                    "This story has expired or is no longer available.",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextPrimary,
+                    textAlign = TextAlign.Center
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, "Close story viewer", tint = TextPrimary)
+                }
+            }
+        }
+        return
+    }
+
+    val isMine = activeStory.authorId == socialVm.currentUserId
+    var replyText by remember(activeStory.id) { mutableStateOf("") }
+    var isReplyFocused by remember { mutableStateOf(false) }
+    var isHolding by remember { mutableStateOf(false) }
+    var isBackgrounded by remember { mutableStateOf(false) }
     var showViewers by remember { mutableStateOf(false) }
+    var showStickerResponses by remember { mutableStateOf(false) }
     var showHighlightDialog by remember { mutableStateOf(false) }
-    val viewers by remember(story.id, isMine) {
-        socialVm.extras.observeStoryViewers(story.id)
+    var viewersError by remember(activeStory.id) { mutableStateOf<String?>(null) }
+    var reactionsError by remember(activeStory.id) { mutableStateOf<String?>(null) }
+    var storyProgress by remember(activeStory.id) { mutableFloatStateOf(0f) }
+    var isVideoBuffering by remember(activeStory.id) { mutableStateOf(false) }
+    var videoError by remember(activeStory.id) { mutableStateOf<String?>(null) }
+    var myStickerResponses by remember(activeStory.id) { mutableStateOf<Map<String, StoryStickerResponse>>(emptyMap()) }
+    val activeStickers = remember(activeStory.id, activeStory.stickerConfigs) { activeStory.parsedStickers() }
+    val isStoryExpired = activeStory.isExpired()
+
+    // Deduplicate viewer writes during this viewer session (Firestore also checks doc existence).
+    val recordedViewedIds = remember { mutableSetOf<String>() }
+
+    // Phase 2.1 security invariant: viewers/reactions/sticker-response listeners ONLY run for the story owner.
+    val viewers by remember(activeStory.id, isMine) {
+        if (isMine) socialVm.extras.observeStoryViewers(activeStory.id) { viewersError = it }
+        else flowOf(emptyList())
     }.collectAsState(initial = emptyList())
-    val reactions by remember(story.id, isMine) {
-        socialVm.extras.observeStoryReactions(story.id)
+    val reactions by remember(activeStory.id, isMine) {
+        if (isMine) socialVm.extras.observeStoryReactions(activeStory.id) { reactionsError = it }
+        else flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
+    val stickerStats by remember(activeStory.id, activeStickers.size) {
+        if (activeStickers.isNotEmpty()) socialVm.phase24.observeStickerStats(activeStory.id)
+        else flowOf(emptyMap<String, StoryStickerStats>())
+    }.collectAsState(initial = emptyMap())
+    val ownerStickerResponses by remember(activeStory.id, isMine, activeStickers.size) {
+        if (isMine && activeStickers.isNotEmpty()) socialVm.phase24.observeOwnerStickerResponses(activeStory.id)
+        else flowOf(emptyList())
     }.collectAsState(initial = emptyList())
 
-    LaunchedEffect(story.id) {
-        if (!isMine) {
-            socialVm.extras.recordStoryView(story, socialVm.currentProfileFallback())
+    LaunchedEffect(activeStory.id, isMine, activeStickers) {
+        if (!isMine && activeStickers.isNotEmpty()) {
+            myStickerResponses = socialVm.phase24.fetchMyStickerResponses(
+                storyId = activeStory.id,
+                stickerIds = activeStickers.map { it.id }
+            )
         }
     }
 
-    val remainingHours = ((story.expiresAtMs - System.currentTimeMillis()) / 3_600_000L).coerceAtLeast(0L)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isBackgrounded = false
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isBackgrounded = true
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-    Box(modifier = Modifier.fillMaxSize().background(MidnightBlack)) {
-        if (story.mediaType == "VIDEO") {
-            val player = remember(story.mediaUrl) {
+    val isPaused = isHolding || isBackgrounded || showViewers || showStickerResponses || showHighlightDialog || isReplyFocused
+
+    fun advanceNext() {
+        val nextDeck = deck.next()
+        if (nextDeck == null) {
+            onDismiss()
+        } else {
+            storyProgress = 0f
+            deck = nextDeck
+        }
+    }
+
+    fun stepPrevious() {
+        storyProgress = 0f
+        deck = deck.previous()
+    }
+
+    LaunchedEffect(activeStory.id) {
+        if (!isMine && activeStory.id !in recordedViewedIds) {
+            recordedViewedIds.add(activeStory.id)
+            socialVm.extras.recordStoryView(activeStory, socialVm.currentProfileFallback())
+                .onFailure { err ->
+                    recordedViewedIds.remove(activeStory.id)
+                    socialVm.showToast(err.localizedMessage ?: "Couldn't record story view")
+                }
+        }
+    }
+
+    // Real-time progress timer for photo stories
+    LaunchedEffect(activeStory.id, isPaused, activeStory.mediaType) {
+        if (activeStory.mediaType == "VIDEO") return@LaunchedEffect
+        var elapsedMs = (storyProgress * PHOTO_STORY_DURATION_MS).toLong()
+        while (elapsedMs < PHOTO_STORY_DURATION_MS) {
+            if (isPaused) {
+                delay(STORY_TICK_MS)
+                continue
+            }
+            delay(STORY_TICK_MS)
+            elapsedMs += STORY_TICK_MS
+            storyProgress = (elapsedMs.toFloat() / PHOTO_STORY_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+        }
+        advanceNext()
+    }
+
+    val remainingHours = ((activeStory.expiresAtMs - System.currentTimeMillis()) / 3_600_000L).coerceAtLeast(0L)
+    val currentGroup = deck.currentGroup
+    val groupSize = deck.totalStoriesInCurrentGroup.coerceAtLeast(1)
+
+    // Horizontal drag accumulator for author-to-author swipes
+    var dragAccum by remember { mutableFloatStateOf(0f) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MidnightBlack)
+            .pointerInput(deck.authorIndex, deck.storyIndex, deck.groups.size) {
+                detectHorizontalDragGestures(
+                    onDragStart = { dragAccum = 0f },
+                    onDragEnd = {
+                        if (dragAccum < -120f && deck.authorIndex < deck.groups.lastIndex) {
+                            storyProgress = 0f
+                            deck = deck.goToAuthor(deck.authorIndex + 1)
+                        } else if (dragAccum > 120f && deck.authorIndex > 0) {
+                            storyProgress = 0f
+                            deck = deck.goToAuthor(deck.authorIndex - 1)
+                        }
+                        dragAccum = 0f
+                    },
+                    onHorizontalDrag = { _, dragAmount -> dragAccum += dragAmount }
+                )
+            }
+            .pointerInput(deck.authorIndex, deck.storyIndex, deck.groups.size) {
+                detectTapGestures(
+                    onPress = {
+                        isHolding = true
+                        tryAwaitRelease()
+                        isHolding = false
+                    },
+                    onTap = { offset ->
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        if (offset.x < width * 0.30f) {
+                            stepPrevious()
+                        } else {
+                            advanceNext()
+                        }
+                    }
+                )
+            }
+    ) {
+        if (activeStory.mediaType == "VIDEO") {
+            val player = remember(activeStory.id, activeStory.mediaUrl) {
                 ExoPlayer.Builder(context).build().apply {
-                    setMediaItem(MediaItem.fromUri(story.mediaUrl))
-                    repeatMode = Player.REPEAT_MODE_ONE
+                    setMediaItem(MediaItem.fromUri(activeStory.mediaUrl))
+                    repeatMode = Player.REPEAT_MODE_OFF
+                    addListener(object : Player.Listener {
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            when (playbackState) {
+                                Player.STATE_BUFFERING -> isVideoBuffering = true
+                                Player.STATE_READY -> {
+                                    isVideoBuffering = false
+                                    videoError = null
+                                }
+                                Player.STATE_ENDED -> {
+                                    isVideoBuffering = false
+                                    advanceNext()
+                                }
+                                else -> Unit
+                            }
+                        }
+
+                        override fun onPlayerError(error: PlaybackException) {
+                            isVideoBuffering = false
+                            videoError = "Couldn't load video story."
+                        }
+                    })
                     prepare()
-                    playWhenReady = true
+                    playWhenReady = !isPaused
                 }
             }
-            LaunchedEffect(Unit) {
-                if (story.attachedTrackId.isBlank()) onPauseMusicForVideo()
+            LaunchedEffect(player, isPaused) {
+                player.playWhenReady = !isPaused
+            }
+            LaunchedEffect(activeStory.id) {
+                if (activeStory.attachedTrackId.isBlank()) onPauseMusicForVideo()
+                while (true) {
+                    val dur = player.duration
+                    if (dur > 0L && !isPaused) {
+                        storyProgress = (player.currentPosition.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    }
+                    delay(STORY_TICK_MS)
+                }
             }
             DisposableEffect(player) { onDispose { player.release() } }
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                         this.player = player
                     }
                 },
-                modifier = Modifier.fillMaxSize()
+                update = { pv -> if (pv.player !== player) pv.player = player },
+                onRelease = { pv -> pv.player = null },
+                modifier = Modifier.fillMaxSize().background(Color.Black)
             )
+            if (isVideoBuffering) {
+                CircularProgressIndicator(
+                    color = ElectricPurpleBright,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+            if (videoError != null) {
+                Text(
+                    text = videoError!!,
+                    color = CoralError,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .background(Color(0xAA06060B), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                )
+            }
         } else {
             AsyncImage(
-                model = story.mediaUrl,
-                contentDescription = story.caption,
+                model = activeStory.mediaUrl,
+                contentDescription = activeStory.caption.ifBlank { "Story" },
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
@@ -160,29 +404,47 @@ fun StoryViewerScreen(
                 .background(Brush.verticalGradient(listOf(Color(0x99000000), Color.Transparent, Color(0xCC000000))))
         )
 
-        // Top Bar
-        Column(modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(3.dp)
-                    .background(Color(0x44FFFFFF), RoundedCornerShape(50))
+        // Top Bar with real-time segmented progress indicator
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.65f)
-                        .height(3.dp)
-                        .background(ElectricPurpleBright, RoundedCornerShape(50))
-                )
+                repeat(groupSize) { idx ->
+                    val segProgress = when {
+                        idx < deck.storyIndex -> 1f
+                        idx == deck.storyIndex -> storyProgress
+                        else -> 0f
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x44FFFFFF))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(segProgress.coerceIn(0f, 1f))
+                                .height(3.dp)
+                                .background(ElectricPurpleBright, RoundedCornerShape(50))
+                        )
+                    }
+                }
             }
             Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                VybesAvatar(story.authorAvatarUrl, story.authorName, size = 40.dp, showRing = true)
+                VybesAvatar(activeStory.authorAvatarUrl, activeStory.authorName, size = 40.dp, showRing = true)
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(story.authorName, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                        if (story.audience == "CLOSE_FRIENDS") {
+                        Text(activeStory.authorName, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                        if (activeStory.audience == "CLOSE_FRIENDS") {
                             Surface(shape = RoundedCornerShape(50), color = Color(0xFF16A34A)) {
                                 Row(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Rounded.Star, null, tint = Color.White, modifier = Modifier.size(10.dp))
@@ -192,8 +454,9 @@ fun StoryViewerScreen(
                             }
                         }
                     }
+                    val counterSuffix = if (deck.groups.size > 1) " • ${deck.authorIndex + 1}/${deck.groups.size}" else ""
                     Text(
-                        "${MediaUtils.formatRelativeTime(story.createdAt)} • ${remainingHours}h left",
+                        "${MediaUtils.formatRelativeTime(activeStory.createdAt)} • ${remainingHours}h left$counterSuffix",
                         style = MaterialTheme.typography.labelSmall,
                         color = SoftLavender
                     )
@@ -204,17 +467,17 @@ fun StoryViewerScreen(
                     }
                     IconButton(onClick = {
                         scope.launch {
-                            socialVm.extras.deleteStory(story.id)
+                            socialVm.extras.deleteStory(activeStory.id)
                                 .onSuccess {
                                     socialVm.showToast("Story deleted")
-                                    onDismiss()
+                                    advanceNext()
                                 }
                         }
                     }) {
                         Icon(Icons.Rounded.DeleteOutline, "Delete story", tint = CoralError)
                     }
                 }
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = onDismiss, modifier = Modifier.testTag("story_close_btn")) {
                     Icon(Icons.Rounded.Close, "Close story", tint = TextPrimary)
                 }
             }
@@ -230,40 +493,149 @@ fun StoryViewerScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            story.toAttachedTrackOrNull()?.let { attached ->
+            activeStory.toAttachedTrackOrNull()?.let { attached ->
                 AttachedTrackPill(
                     track = attached,
-                    isPlaying = isPlayingAttached,
+                    isPlaying = isPlayingAttached && currentGroup?.stories?.getOrNull(deck.storyIndex)?.attachedTrackId == attached.trackId,
                     onClick = { onPlayAttached(attached) }
                 )
             }
-            if (story.caption.isNotBlank()) {
-                Text(story.caption, style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
+            if (activeStickers.isNotEmpty()) {
+                StoryStickersOverlay(
+                    stickers = activeStickers,
+                    isOwner = isMine,
+                    isExpired = isStoryExpired,
+                    myResponses = myStickerResponses,
+                    statsBySticker = stickerStats,
+                    onSubmitOption = { sticker, optIdx ->
+                        if (isStoryExpired) {
+                            socialVm.showToast("This story has expired.")
+                        } else {
+                            scope.launch {
+                                val me = socialVm.currentProfileFallback()
+                                socialVm.phase24.submitStickerResponse(
+                                    story = activeStory,
+                                    sticker = sticker,
+                                    responder = me,
+                                    selectedOptionIndex = optIdx
+                                ).onSuccess {
+                                    myStickerResponses = myStickerResponses + (sticker.id to StoryStickerResponse(
+                                        stickerId = sticker.id,
+                                        stickerType = sticker.type,
+                                        userId = me.userId,
+                                        displayName = me.displayName,
+                                        selectedOptionIndex = optIdx
+                                    ))
+                                    socialVm.showToast("Response recorded!")
+                                }.onFailure { err ->
+                                    socialVm.showToast(err.localizedMessage ?: "Couldn't submit response")
+                                }
+                            }
+                        }
+                    },
+                    onSubmitQuestion = { sticker, answer ->
+                        if (isStoryExpired) {
+                            socialVm.showToast("This story has expired.")
+                        } else {
+                            scope.launch {
+                                val me = socialVm.currentProfileFallback()
+                                socialVm.phase24.submitStickerResponse(
+                                    story = activeStory,
+                                    sticker = sticker,
+                                    responder = me,
+                                    answerText = answer
+                                ).onSuccess {
+                                    myStickerResponses = myStickerResponses + (sticker.id to StoryStickerResponse(
+                                        stickerId = sticker.id,
+                                        stickerType = sticker.type,
+                                        userId = me.userId,
+                                        displayName = me.displayName,
+                                        answerText = answer
+                                    ))
+                                    socialVm.showToast("Answer sent to creator!")
+                                }.onFailure { err ->
+                                    socialVm.showToast(err.localizedMessage ?: "Couldn't submit answer")
+                                }
+                            }
+                        }
+                    },
+                    onSubmitEmoji = { sticker, emoji ->
+                        if (isStoryExpired) {
+                            socialVm.showToast("This story has expired.")
+                        } else {
+                            scope.launch {
+                                val me = socialVm.currentProfileFallback()
+                                socialVm.phase24.submitStickerResponse(
+                                    story = activeStory,
+                                    sticker = sticker,
+                                    responder = me,
+                                    emojiValue = emoji
+                                ).onSuccess {
+                                    myStickerResponses = myStickerResponses + (sticker.id to StoryStickerResponse(
+                                        stickerId = sticker.id,
+                                        stickerType = sticker.type,
+                                        userId = me.userId,
+                                        displayName = me.displayName,
+                                        emojiValue = emoji
+                                    ))
+                                    socialVm.showToast("Reacted $emoji")
+                                }.onFailure { err ->
+                                    socialVm.showToast(err.localizedMessage ?: "Couldn't submit reaction")
+                                }
+                            }
+                        }
+                    },
+                    onPlayMusicTrack = { onPlayAttached(it) }
+                )
+            }
+
+            if (activeStory.caption.isNotBlank()) {
+                Text(activeStory.caption, style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
             }
 
             if (isMine) {
-                Surface(
-                    onClick = { showViewers = true },
-                    shape = RoundedCornerShape(50),
-                    color = Color(0x88161524),
-                    border = BorderStroke(1.dp, GlassBorder),
-                    modifier = Modifier.testTag("story_viewers_btn")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        onClick = { showViewers = true },
+                        shape = RoundedCornerShape(50),
+                        color = Color(0x88161524),
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier.testTag("story_viewers_btn")
                     ) {
-                        Icon(Icons.Rounded.Visibility, null, tint = SoftLavender, modifier = Modifier.size(18.dp))
-                        Text(
-                            "${maxOf(story.viewersCount, viewers.size.toLong())} viewers • ${reactions.size} reactions",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TextPrimary
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Visibility, null, tint = SoftLavender, modifier = Modifier.size(18.dp))
+                            Text(
+                                "${maxOf(activeStory.viewersCount, viewers.size.toLong())} viewers • ${reactions.size} reactions",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+                    if (activeStickers.isNotEmpty()) {
+                        Surface(
+                            onClick = { showStickerResponses = true },
+                            shape = RoundedCornerShape(50),
+                            color = ElectricPurpleBright.copy(alpha = 0.25f),
+                            border = BorderStroke(1.dp, ElectricPurpleBright),
+                            modifier = Modifier.testTag("story_sticker_responses_btn")
+                        ) {
+                            Text(
+                                "${ownerStickerResponses.size} responses",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
                     }
                 }
             } else {
-                // Quick Emoji Reactions
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -275,8 +647,9 @@ fun StoryViewerScreen(
                             border = BorderStroke(0.5.dp, GlassBorder),
                             modifier = Modifier.clickable {
                                 scope.launch {
-                                    socialVm.extras.reactToStory(story, socialVm.currentProfileFallback(), emoji)
+                                    socialVm.extras.reactToStory(activeStory, socialVm.currentProfileFallback(), emoji)
                                         .onSuccess { socialVm.showToast("Reacted $emoji") }
+                                        .onFailure { err -> socialVm.showToast(err.localizedMessage ?: "Couldn't react to story") }
                                 }
                             }
                         ) {
@@ -285,34 +658,36 @@ fun StoryViewerScreen(
                     }
                 }
 
-                // Reply to Story (routed into Direct Messages)
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     OutlinedTextField(
                         value = replyText,
                         onValueChange = { replyText = it },
-                        placeholder = { Text("Reply to ${story.authorName.substringBefore(' ')}...") },
+                        placeholder = { Text("Reply to ${activeStory.authorName.substringBefore(' ')}...") },
                         singleLine = true,
                         shape = RoundedCornerShape(50),
                         colors = vybesTextFieldColors(),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { isReplyFocused = it.isFocused }
                     )
                     Spacer(Modifier.width(8.dp))
                     IconButton(onClick = {
                         val msg = replyText.trim()
                         if (msg.isNotBlank()) {
                             replyText = ""
+                            isReplyFocused = false
                             scope.launch {
                                 val me = socialVm.currentProfileFallback()
-                                val authorProfile = socialVm.allProfiles.value.firstOrNull { it.userId == story.authorId }
-                                    ?: com.example.data.model.PublicProfile(
-                                        userId = story.authorId,
-                                        displayName = story.authorName,
-                                        avatarUrl = story.authorAvatarUrl
+                                val authorProfile = socialVm.allProfiles.value.firstOrNull { it.userId == activeStory.authorId }
+                                    ?: PublicProfile(
+                                        userId = activeStory.authorId,
+                                        displayName = activeStory.authorName,
+                                        avatarUrl = activeStory.authorAvatarUrl
                                     )
                                 socialVm.repository.createOrOpenDirectChat(me, authorProfile).onSuccess { convId ->
-                                    val tempConv = com.example.data.model.Conversation(
+                                    val tempConv = Conversation(
                                         id = convId,
-                                        memberUids = listOf(socialVm.currentUserId, story.authorId).sorted()
+                                        memberUids = listOf(socialVm.currentUserId, activeStory.authorId).sorted()
                                     )
                                     socialVm.extras.sendRichMessage(
                                         conversation = tempConv,
@@ -346,9 +721,14 @@ fun StoryViewerScreen(
             ) {
                 Text("Story Viewers (${viewers.size})", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
                 Spacer(Modifier.height(10.dp))
-                if (viewers.isEmpty()) {
+                if (viewersError != null) {
+                    Text(viewersError!!, color = CoralError, style = MaterialTheme.typography.bodyMedium)
+                } else if (reactionsError != null) {
+                    Text(reactionsError!!, color = CoralError, style = MaterialTheme.typography.bodySmall)
+                }
+                if (viewers.isEmpty() && viewersError == null) {
                     Text("No viewers yet.", color = TextSecondary)
-                } else {
+                } else if (viewers.isNotEmpty()) {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(viewers, key = { it.userId }) { v ->
                             StoryViewerRow(v, reactions.firstOrNull { it.userId == v.userId }?.emoji)
@@ -361,15 +741,29 @@ fun StoryViewerScreen(
 
     if (showHighlightDialog) {
         CreateHighlightDialog(
-            defaultCoverUrl = story.mediaUrl,
+            defaultCoverUrl = activeStory.mediaUrl,
             onCreate = { title, cover ->
                 scope.launch {
-                    socialVm.extras.createHighlight(title, cover, listOf(story.mediaUrl), listOf(story.caption))
+                    val isPriv = socialVm.myProfile.value?.privateAccount ?: false
+                    socialVm.phase24.createHighlightFromStories(
+                        title = title,
+                        coverUrl = cover,
+                        stories = listOf(activeStory),
+                        ownerPrivate = isPriv
+                    )
                         .onSuccess { socialVm.showToast("Added to \"$title\" highlight") }
                         .onFailure { socialVm.showToast(it.localizedMessage ?: "Failed to save highlight") }
                 }
             },
             onDismiss = { showHighlightDialog = false }
+        )
+    }
+
+    if (showStickerResponses && isMine) {
+        StoryStickerResponsesSheet(
+            responses = ownerStickerResponses,
+            stickers = activeStickers,
+            onDismiss = { showStickerResponses = false }
         )
     }
 }

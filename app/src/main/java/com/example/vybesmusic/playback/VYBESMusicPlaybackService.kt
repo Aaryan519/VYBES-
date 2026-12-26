@@ -39,6 +39,8 @@ class VYBESMusicPlaybackService : Service() {
     private var stateJob: Job? = null
     private var artJob: Job? = null
     private var lastArtUrl: String = ""
+    private var lastTrackKey: String = ""
+    private var artRequestToken: Long = 0L
     private var cachedArt: Bitmap? = null
 
     override fun onCreate() {
@@ -84,11 +86,30 @@ class VYBESMusicPlaybackService : Service() {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     return@collect
                 }
-                if (track.artworkUrl != lastArtUrl) {
+                if (track.stableKey != lastTrackKey || track.artworkUrl != lastArtUrl) {
+                    lastTrackKey = track.stableKey
                     lastArtUrl = track.artworkUrl
-                    fetchArtwork(track.artworkUrl) { bmp ->
-                        cachedArt = bmp
-                        updateMediaSessionAndNotification(snap.titleOrEmpty(), snap.artistOrEmpty(), snap.isPlaying, snap.positionMs, snap.durationMs, bmp)
+                    // Clear stale bitmap immediately so previous song art NEVER flashes
+                    cachedArt = null
+                    val token = ++artRequestToken
+                    val expectedUrl = track.artworkUrl
+                    val expectedTitle = snap.titleOrEmpty()
+                    val expectedArtist = snap.artistOrEmpty()
+                    fetchArtwork(expectedUrl) { bmp ->
+                        if (token == artRequestToken && expectedUrl == lastArtUrl) {
+                            cachedArt = bmp
+                            val latest = controller.state.value
+                            if (latest.currentTrack?.stableKey == track.stableKey) {
+                                updateMediaSessionAndNotification(
+                                    expectedTitle,
+                                    expectedArtist,
+                                    latest.isPlaying,
+                                    latest.positionMs,
+                                    latest.durationMs,
+                                    bmp
+                                )
+                            }
+                        }
                     }
                 }
                 updateMediaSessionAndNotification(snap.titleOrEmpty(), snap.artistOrEmpty(), snap.isPlaying, snap.positionMs, snap.durationMs, cachedArt)

@@ -2,10 +2,26 @@ import { onDocumentCreated } from "firebase-functions/v2/firestore";
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
 import { getFirestore } from "firebase-admin/firestore";
-import { chunkArray, shouldDeliverNotification } from "./guards";
+import {
+  buildAccountDeletionAuditEntry,
+  chunkArray,
+  extractVybesAuthClaims,
+  formatSafeStepErrorTag,
+  resolveVybesFirestoreDatabaseId,
+  resolveVybesStorageBucket,
+  shouldDeletePublicProfileAfterUsernameStep,
+  shouldDeliverNotification,
+  shouldDeleteSharedAuthIdentity,
+  validateMediaPrefix,
+} from "./guards";
 
-const dbId = process.env.VYBES_FIRESTORE_DATABASE_ID || "ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854";
+const dbId = resolveVybesFirestoreDatabaseId(process.env);
 const getDb = () => getFirestore(admin.app(), dbId);
+
+function getDedicatedVybesBucket() {
+  const bucketName = resolveVybesStorageBucket(process.env);
+  return admin.storage().bucket(bucketName);
+}
 
 async function deleteDocsInChunks(
   db: admin.firestore.Firestore,
@@ -119,61 +135,132 @@ export const onAnnouncementCreated = onDocumentCreated(
 );
 
 /**
- * Trusted server-side cascading account deletion cleanup.
- * Releases reserved username, deletes owned content in chunked batches (<=400),
- * recursively deletes private user tree, cleans Storage prefixes best-effort,
- * and deletes the Firebase Auth account.
+ * Trusted server-side cascading VYBES account-data deletion.
+ * - Scoped strictly to the named VYBES Firestore database.
+ * - Cleans Storage prefixes ONLY when dedicated `VYBES_STORAGE_BUCKET` is configured;
+ *   never touches the shared default bucket.
+ * - Never deletes the shared Firebase Auth identity unless caller explicitly passes
+ *   `{ deleteSharedAuthIdentity: true, confirmDeleteSharedIdentity: "DELETE_SHARED_AUTH_ACCOUNT" }`.
  */
 export const deleteAccountCascade = onCall(async (request) => {
   if (!request.auth) throw new HttpsError("unauthenticated", "Authentication required.");
   const uid = request.auth.uid;
   const db = getDb();
+  const partialFailures: string[] = [];
 
-  // Release reserved username if present
-  const pubSnap = await db.collection("public_profiles").doc(uid).get();
-  const username = String(pubSnap.data()?.username || "").trim().toLowerCase();
-  if (username) {
-    const unameRef = db.collection("usernames").doc(username);
-    const unameSnap = await unameRef.get();
-    if (unameSnap.exists && unameSnap.data()?.userId === uid) {
-      await unameRef.delete();
+  async function runStep(stepName: string, fn: () => Promise<void>) {
+    try {
+      await fn();
+    } catch (err) {
+      console.warn(`[deleteAccountCascade] step failed: ${stepName} (${formatSafeStepErrorTag(err)})`);
+      partialFailures.push(stepName);
     }
   }
 
+  // Release reserved username if present
+  await runStep("usernames", async () => {
+    const pubSnap = await db.collection("public_profiles").doc(uid).get();
+    const username = String(pubSnap.data()?.username || "").trim().toLowerCase();
+    if (username) {
+      const unameRef = db.collection("usernames").doc(username);
+      const unameSnap = await unameRef.get();
+      if (unameSnap.exists && unameSnap.data()?.userId === uid) {
+        await unameRef.delete();
+      }
+    }
+  });
+
   // Delete owned posts, reels, stories in safe batch chunks
   for (const col of ["posts", "reels", "stories"]) {
-    const snap = await db.collection(col).where("authorId", "==", uid).get();
-    if (!snap.empty) await deleteDocsInChunks(db, snap.docs);
+    await runStep(col, async () => {
+      const snap = await db.collection(col).where("authorId", "==", uid).get();
+      if (!snap.empty) await deleteDocsInChunks(db, snap.docs);
+    });
   }
 
   // Delete owned highlights & playlists
   for (const col of ["highlights", "playlists"]) {
-    const snap = await db.collection(col).where("ownerId", "==", uid).get();
-    if (!snap.empty) await deleteDocsInChunks(db, snap.docs);
+    await runStep(col, async () => {
+      const snap = await db.collection(col).where("ownerId", "==", uid).get();
+      if (!snap.empty) await deleteDocsInChunks(db, snap.docs);
+    });
   }
 
   // Delete follow edges involving this user
-  const followingSnap = await db.collection("follows").where("followerId", "==", uid).get();
-  if (!followingSnap.empty) await deleteDocsInChunks(db, followingSnap.docs);
-  const followersSnap = await db.collection("follows").where("targetId", "==", uid).get();
-  if (!followersSnap.empty) await deleteDocsInChunks(db, followersSnap.docs);
+  await runStep("follows_outgoing", async () => {
+    const followingSnap = await db.collection("follows").where("followerId", "==", uid).get();
+    if (!followingSnap.empty) await deleteDocsInChunks(db, followingSnap.docs);
+  });
+  await runStep("follows_incoming", async () => {
+    const followersSnap = await db.collection("follows").where("targetId", "==", uid).get();
+    if (!followersSnap.empty) await deleteDocsInChunks(db, followersSnap.docs);
+  });
 
-  // Delete public profile and private doc tree (including music_signals, music_prefs, fcm_tokens, notifications)
-  await db.collection("public_profiles").doc(uid).delete();
-  await db.recursiveDelete(db.collection("users").doc(uid));
+  // Delete active note, public profile, and private doc tree (including music_signals, music_prefs, fcm_tokens, notifications)
+  await runStep("notes", async () => {
+    await db.collection("notes").doc(uid).delete();
+  });
+  if (shouldDeletePublicProfileAfterUsernameStep(partialFailures)) {
+    await runStep("public_profiles", async () => {
+      await db.collection("public_profiles").doc(uid).delete();
+    });
+  } else {
+    partialFailures.push("public_profiles_deferred");
+  }
+  await runStep("users_tree", async () => {
+    await db.recursiveDelete(db.collection("users").doc(uid));
+  });
 
-  // Best-effort Storage prefix cleanup
-  try {
-    const bucket = admin.storage().bucket();
-    for (const prefix of [`avatars/${uid}/`, `posts/${uid}/`, `reels/${uid}/`, `stories/${uid}/`]) {
-      await bucket.deleteFiles({ prefix });
+  // Dedicated-bucket-only Storage prefix cleanup (never falls back to shared default bucket)
+  let storageCleanup = "SKIPPED_BUCKET_NOT_CONFIGURED";
+  if (process.env.VYBES_STORAGE_BUCKET) {
+    try {
+      const bucket = getDedicatedVybesBucket();
+      for (const prefix of [`avatars/${uid}/`, `posts/${uid}/`, `reels/${uid}/`, `stories/${uid}/`]) {
+        await bucket.deleteFiles({ prefix });
+      }
+      storageCleanup = "COMPLETED";
+    } catch (err) {
+      const errTag = formatSafeStepErrorTag(err);
+      console.warn(`[deleteAccountCascade] storage cleanup failed (${errTag})`);
+      storageCleanup = `FAILED: ${errTag}`;
+      partialFailures.push("storage_prefix_cleanup");
     }
-  } catch {
-    // Storage bucket may not be provisioned yet
   }
 
-  await admin.auth().deleteUser(uid);
-  return { ok: true };
+  // Shared Firebase Auth identity deletion is strictly opt-in with explicit confirmation
+  let authIdentityDeleted = false;
+  if (shouldDeleteSharedAuthIdentity(request.data as Record<string, unknown> | undefined)) {
+    try {
+      await admin.auth().deleteUser(uid);
+      authIdentityDeleted = true;
+    } catch (err) {
+      console.warn(`[deleteAccountCascade] shared_auth_delete failed (${formatSafeStepErrorTag(err)})`);
+      partialFailures.push("shared_auth_delete");
+    }
+  }
+
+  // Record non-PII immutable audit entry (best-effort; never masks deletion outcome)
+  await runStep("audit_log", async () => {
+    const entry = buildAccountDeletionAuditEntry({
+      uid,
+      storageCleanup,
+      authIdentityDeleted,
+      partialFailures,
+    });
+    await db.collection("audit_logs").add({
+      ...entry,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  });
+
+  return {
+    ok: partialFailures.length === 0,
+    vybesDataDeleted: true,
+    storageCleanup,
+    authIdentityDeleted,
+    partialFailures,
+  };
 });
 
 /**
@@ -231,37 +318,48 @@ export const refreshMusicRecommendations = onCall(async (request) => {
 
 /**
  * Admin-only orphan Storage media cleanup for a deleted post/reel/story path.
+ * Uses strictly VYBES-namespaced custom claims and requires dedicated `VYBES_STORAGE_BUCKET`.
  */
 export const deleteMediaPrefix = onCall(async (request) => {
   if (!request.auth) throw new HttpsError("unauthenticated", "Authentication required.");
   const token = request.auth.token || {};
-  const isAllowed =
-    token.superAdmin === true ||
-    token.role === "SUPER_ADMIN" ||
-    token.role === "ADMIN" ||
-    token.role === "MODERATOR";
-  if (!isAllowed) {
-    throw new HttpsError("permission-denied", "Admin or moderator role required.");
+  const claims = extractVybesAuthClaims(token);
+  if (!claims.isModeratorOrAbove) {
+    throw new HttpsError("permission-denied", "VYBES admin or moderator role required.");
   }
-  const prefix = String(request.data?.prefix || "").trim();
-  const validPrefix = /^(avatars|posts|reels|stories)\/[a-zA-Z0-9_-]+\//.test(prefix) && !prefix.includes("..");
-  if (!validPrefix) {
-    throw new HttpsError("invalid-argument", "Invalid media prefix.");
+  const db = getDb();
+  const roleSnap = await db.collection("admin_roles").doc(request.auth.uid).get();
+  if (roleSnap.exists && roleSnap.data()?.status !== "ACTIVE") {
+    throw new HttpsError("permission-denied", "VYBES admin role document is not active.");
   }
 
-  const bucket = admin.storage().bucket();
+  const prefixCheck = validateMediaPrefix(request.data?.prefix);
+  if (!prefixCheck.ok) {
+    throw new HttpsError("invalid-argument", prefixCheck.reason);
+  }
+  const prefix = prefixCheck.prefix;
+
+  let bucket: ReturnType<typeof admin.storage> extends { bucket: (...args: any[]) => infer B } ? B : never;
+  try {
+    bucket = getDedicatedVybesBucket();
+  } catch (err) {
+    throw new HttpsError(
+      "failed-precondition",
+      err instanceof Error ? err.message : "VYBES_STORAGE_BUCKET is not configured."
+    );
+  }
+
   await bucket.deleteFiles({ prefix });
 
-  const db = getDb();
   await db.collection("audit_logs").add({
     actorUid: request.auth.uid,
     actorName: String(token.email || request.auth.uid).slice(0, 80),
-    actorRole: String(token.role || "ADMIN"),
+    actorRole: claims.vybesRole || "ADMIN",
     action: "STORAGE_MEDIA_DELETED",
     targetType: "storage",
-    targetId: prefix.slice(0, 160),
-    summary: `Deleted media prefix ${prefix}`,
+    targetId: `${bucket.name}/${prefix}`.slice(0, 160),
+    summary: `Deleted media prefix ${prefix} from dedicated bucket ${bucket.name}`,
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
-  return { ok: true, deletedPrefix: prefix };
+  return { ok: true, bucket: bucket.name, deletedPrefix: prefix };
 });

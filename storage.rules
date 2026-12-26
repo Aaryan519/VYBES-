@@ -19,10 +19,10 @@ service firebase.storage {
 
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.get('superAdmin', false) == true ||
-        request.auth.token.get('role', '') == 'SUPER_ADMIN' ||
-        request.auth.token.get('role', '') == 'ADMIN' ||
-        request.auth.token.get('role', '') == 'MODERATOR'
+        request.auth.token.get('vybesSuperAdmin', false) == true ||
+        request.auth.token.get('vybesRole', '') == 'SUPER_ADMIN' ||
+        request.auth.token.get('vybesRole', '') == 'ADMIN' ||
+        request.auth.token.get('vybesRole', '') == 'MODERATOR'
       );
     }
 
@@ -44,6 +44,14 @@ service firebase.storage {
     // Named Enterprise Firestore database for cross-service authorization checks
     function conversationData(conversationId) {
       return firestore.get(/databases/ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854/documents/conversations/$(conversationId)).data;
+    }
+
+    function channelData(channelId) {
+      return firestore.get(/databases/ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854/documents/broadcast_channels/$(channelId)).data;
+    }
+
+    function isChannelMember(channelId, uid) {
+      return firestore.exists(/databases/ai-studio-android-vybes-1f702227-bd7f-4708-b134-82eaa0770854/documents/broadcast_channels/$(channelId)/members/$(uid));
     }
 
     // Default deny
@@ -102,14 +110,36 @@ service firebase.storage {
       allow delete: if isOwner(senderId);
     }
 
+    // Broadcast channel media: owner/moderator write when active; public or member read
+    match /broadcast_channels/{channelId}/{senderId}/{fileName} {
+      allow read: if isSignedIn() && (
+        (channelData(channelId).get('deleted', false) == false && (
+          channelData(channelId).get('publicChannel', true) == true ||
+          channelData(channelId).ownerId == request.auth.uid ||
+          request.auth.uid in channelData(channelId).get('moderatorUids', []) ||
+          isChannelMember(channelId, request.auth.uid)
+        )) ||
+        channelData(channelId).ownerId == request.auth.uid
+      );
+      allow create, update: if isOwner(senderId) && isValidFileName(fileName) &&
+        channelData(channelId).get('deleted', false) == false && (
+          channelData(channelId).ownerId == request.auth.uid ||
+          request.auth.uid in channelData(channelId).get('moderatorUids', [])
+        ) && (
+          (isImage() && request.resource.size <= 15 * 1024 * 1024) ||
+          (isVideo() && request.resource.size <= 50 * 1024 * 1024)
+        );
+      allow delete: if isOwner(senderId) || isAdmin();
+    }
+
     // Music curation artwork: Music Managers / Admins only
     match /music_curation/{fileName} {
       allow read: if isSignedIn();
       allow create, update: if isSignedIn() && isValidFileName(fileName) && (
-        request.auth.token.get('superAdmin', false) == true ||
-        request.auth.token.get('role', '') == 'SUPER_ADMIN' ||
-        request.auth.token.get('role', '') == 'ADMIN' ||
-        request.auth.token.get('role', '') == 'MUSIC_MANAGER'
+        request.auth.token.get('vybesSuperAdmin', false) == true ||
+        request.auth.token.get('vybesRole', '') == 'SUPER_ADMIN' ||
+        request.auth.token.get('vybesRole', '') == 'ADMIN' ||
+        request.auth.token.get('vybesRole', '') == 'MUSIC_MANAGER'
       ) && isImage() && request.resource.size <= 10 * 1024 * 1024;
       allow delete: if isAdmin();
     }

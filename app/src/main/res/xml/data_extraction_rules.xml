@@ -1,19 +1,17 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
--->
+<?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
+    <!-- Explicit allowlist (API 31+): preserve ONLY non-sensitive UI and music preferences.
+         Firebase Auth tokens/prefs, App Check & FCM state, SharedPreferences
+         (vybes_music_playback_snapshot.xml), Room/SQLite databases, offline music vaults
+         (files/offline_music/), downloads (files/vybes_downloads/), local JSON caches
+         (files/vybes_music_data/), and transient call state are excluded from both cloud
+         backup and device-to-device transfer. -->
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <include domain="file" path="datastore/vybes_app_preferences.preferences_pb" />
+        <include domain="file" path="datastore/vybes_music_prefs.preferences_pb" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <include domain="file" path="datastore/vybes_app_preferences.preferences_pb" />
+        <include domain="file" path="datastore/vybes_music_prefs.preferences_pb" />
     </device-transfer>
-    -->
 </data-extraction-rules>

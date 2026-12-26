@@ -24,10 +24,12 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
@@ -64,6 +66,7 @@ class VybesSocialExtrasRepository(
             "authorName" to profile.displayName.ifBlank { "VYBES Creator" }.take(80),
             "authorUsername" to profile.username.ifBlank { "creator" }.take(40),
             "authorAvatarUrl" to profile.avatarUrl.take(200000),
+            "authorPrivate" to profile.privateAccount,
             "mediaUrl" to cleanUrls.first().take(250000),
             "mediaUrls" to cleanUrls.map { it.take(180000) },
             "mediaType" to if (mediaType == "VIDEO") "VIDEO" else "PHOTO",
@@ -148,6 +151,7 @@ class VybesSocialExtrasRepository(
             "authorName" to profile.displayName.ifBlank { "VYBES Creator" }.take(80),
             "authorUsername" to profile.username.ifBlank { "creator" }.take(40),
             "authorAvatarUrl" to profile.avatarUrl.take(200000),
+            "authorPrivate" to profile.privateAccount,
             "mediaUrl" to mediaUrl.take(250000),
             "mediaType" to if (mediaType == "VIDEO") "VIDEO" else "PHOTO",
             "caption" to caption.trim().take(2200),
@@ -209,16 +213,30 @@ class VybesSocialExtrasRepository(
         mediaType: String,
         audience: String,
         caption: String,
-        attachedTrack: VybesTrack?
+        attachedTrack: VybesTrack?,
+        closeFriendUids: List<String> = emptyList()
     ): Result<Unit> = runOpUnit(OperationType.CREATE, "stories") { uid ->
         require(mediaUrl.isNotBlank()) { "Please select an image or video for your story" }
+        val normalizedAudience = when (audience) {
+            "EVERYONE", "PUBLIC" -> "PUBLIC"
+            "FOLLOWERS" -> "FOLLOWERS"
+            "CLOSE_FRIENDS" -> "CLOSE_FRIENDS"
+            else -> "PUBLIC"
+        }
+        val safeCloseFriends = if (normalizedAudience == "CLOSE_FRIENDS") {
+            closeFriendUids.filter { it.isNotBlank() && it != uid }.distinct().take(100)
+        } else {
+            emptyList()
+        }
         val payload = mutableMapOf<String, Any?>(
             "authorId" to uid,
             "authorName" to profile.displayName.ifBlank { "VYBES User" }.take(80),
             "authorAvatarUrl" to profile.avatarUrl.take(200000),
+            "authorPrivate" to profile.privateAccount,
             "mediaUrl" to mediaUrl.take(250000),
             "mediaType" to if (mediaType == "VIDEO") "VIDEO" else "PHOTO",
-            "audience" to if (audience in listOf("EVERYONE", "FOLLOWERS", "CLOSE_FRIENDS")) audience else "EVERYONE",
+            "audience" to normalizedAudience,
+            "closeFriendUids" to safeCloseFriends,
             "caption" to caption.trim().take(400),
             "viewersCount" to 0L,
             "expiresAtMs" to (System.currentTimeMillis() + 24L * 60L * 60L * 1000L),
@@ -263,10 +281,23 @@ class VybesSocialExtrasRepository(
             }
         }
 
-    fun observeStoryViewers(storyId: String): Flow<List<StoryViewer>> =
+    fun observeStoryViewers(
+        storyId: String,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<StoryViewer>> =
         db.collection("stories").document(storyId).collection("viewers")
             .snapshots()
             .map { snap -> snap.toObjects(StoryViewer::class.java, estimate) }
+            .catch { err ->
+                if (err is CancellationException) throw err
+                val msg = if (err is FirebaseFirestoreException && err.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    "Only the story owner can view the viewer list."
+                } else {
+                    err.localizedMessage ?: "Couldn't load story viewers."
+                }
+                onError?.invoke(msg)
+                emit(emptyList())
+            }
 
     suspend fun reactToStory(story: Story, viewer: PublicProfile, emoji: String): Result<Unit> =
         runOpUnit(OperationType.WRITE, "stories/${story.id}/reactions") { uid ->
@@ -297,22 +328,40 @@ class VybesSocialExtrasRepository(
             }
         }
 
-    fun observeStoryReactions(storyId: String): Flow<List<StoryReaction>> =
+    fun observeStoryReactions(
+        storyId: String,
+        onError: ((String) -> Unit)? = null
+    ): Flow<List<StoryReaction>> =
         db.collection("stories").document(storyId).collection("reactions")
             .snapshots()
             .map { snap -> snap.toObjects(StoryReaction::class.java, estimate) }
+            .catch { err ->
+                if (err is CancellationException) throw err
+                val msg = if (err is FirebaseFirestoreException && err.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    "Only the story owner can view reactions."
+                } else {
+                    err.localizedMessage ?: "Couldn't load story reactions."
+                }
+                onError?.invoke(msg)
+                emit(emptyList())
+            }
 
     fun observeHighlights(ownerId: String): Flow<List<StoryHighlight>> =
         db.collection("highlights")
             .whereEqualTo("ownerId", ownerId)
             .snapshots()
             .map { snap -> snap.toObjects(StoryHighlight::class.java, estimate) }
+            .catch { err ->
+                if (err is CancellationException) throw err
+                emit(emptyList())
+            }
 
     suspend fun createHighlight(
         title: String,
         coverUrl: String,
         storyMediaUrls: List<String>,
-        storyCaptions: List<String>
+        storyCaptions: List<String>,
+        ownerPrivate: Boolean = false
     ): Result<String> = runOp(OperationType.CREATE, "highlights") { uid ->
         val safeTitle = title.trim().take(60)
         require(safeTitle.isNotEmpty()) { "Highlight title is required" }
@@ -320,6 +369,7 @@ class VybesSocialExtrasRepository(
         ref.set(
             mapOf(
                 "ownerId" to uid,
+                "ownerPrivate" to ownerPrivate,
                 "title" to safeTitle,
                 "coverUrl" to coverUrl.ifBlank { storyMediaUrls.firstOrNull().orEmpty() }.take(200000),
                 "storyMediaUrls" to storyMediaUrls.take(20),
@@ -405,10 +455,11 @@ class VybesSocialExtrasRepository(
 
     suspend fun toggleMessageReaction(conversationId: String, msg: ChatMessage, emoji: String): Result<Unit> =
         runOpUnit(OperationType.UPDATE, "conversations/$conversationId/messages/${msg.id}") { uid ->
-            val updated = msg.reactions.toMutableMap()
-            if (updated[uid] == emoji) updated.remove(uid) else updated[uid] = emoji.take(12)
+            val sanitized = emoji.trim().take(12)
+            require(sanitized.isNotEmpty()) { "Reaction cannot be empty" }
+            val nextValue: Any = if (msg.reactions[uid] == sanitized) FieldValue.delete() else sanitized
             db.collection("conversations").document(conversationId).collection("messages").document(msg.id)
-                .update(mapOf("reactions" to updated)).await()
+                .update(com.google.firebase.firestore.FieldPath.of("reactions", uid), nextValue).await()
         }
 
     suspend fun softDeleteMessage(conversationId: String, messageId: String): Result<Unit> =
@@ -449,18 +500,94 @@ class VybesSocialExtrasRepository(
             ).await()
         }
 
-    // --- Followers / Following Lists ---
-    fun observeFollowersOf(targetUid: String): Flow<List<FollowEdge>> =
-        db.collection("follows")
-            .whereEqualTo("targetId", targetUid)
-            .snapshots()
-            .map { snap -> snap.toObjects(FollowEdge::class.java, estimate) }
+    suspend fun updateGroupName(conversationId: String, newName: String): Result<Unit> =
+        runOpUnit(OperationType.UPDATE, "conversations/$conversationId") {
+            val safe = newName.trim().take(100)
+            require(safe.isNotEmpty()) { "Group name cannot be empty" }
+            db.collection("conversations").document(conversationId).update(
+                mapOf("groupName" to safe, "updatedAt" to FieldValue.serverTimestamp())
+            ).await()
+        }
 
-    fun observeFollowingOf(followerUid: String): Flow<List<FollowEdge>> =
-        db.collection("follows")
-            .whereEqualTo("followerId", followerUid)
-            .snapshots()
+    suspend fun updateGroupMembers(
+        conversationId: String,
+        memberUids: List<String>,
+        memberNames: Map<String, String>,
+        memberAvatars: Map<String, String>,
+        adminUids: List<String>
+    ): Result<Unit> = runOpUnit(OperationType.UPDATE, "conversations/$conversationId") {
+        val cleanMembers = memberUids.distinct().take(50)
+        val cleanAdmins = adminUids.filter { it in cleanMembers }.distinct()
+        require(cleanMembers.size >= 2) { "A group must keep at least 2 members" }
+        require(cleanAdmins.isNotEmpty()) { "A group must have at least 1 admin" }
+        db.collection("conversations").document(conversationId).update(
+            mapOf(
+                "memberUids" to cleanMembers,
+                "memberNames" to memberNames,
+                "memberAvatars" to memberAvatars,
+                "adminUids" to cleanAdmins,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+    }
+
+    suspend fun leaveGroupChat(conversation: Conversation): Result<Unit> =
+        runOpUnit(OperationType.UPDATE, "conversations/${conversation.id}") { uid ->
+            require(conversation.groupChat) { "Use delete for direct chats" }
+            val nextMembers = conversation.memberUids.filter { it != uid }
+            require(nextMembers.size >= 2) { "A group must keep at least 2 members to leave" }
+            val nextAdmins = conversation.adminUids.filter { it != uid }
+            db.collection("conversations").document(conversation.id).update(
+                mapOf(
+                    "memberUids" to nextMembers,
+                    "adminUids" to nextAdmins,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
+
+    // --- Followers / Following Lists ---
+    fun observeFollowersOf(
+        targetUid: String,
+        currentUid: String = auth.currentUser?.uid.orEmpty(),
+        isTargetPrivate: Boolean = false
+    ): Flow<List<FollowEdge>> {
+        val query = if (targetUid == currentUid) {
+            db.collection("follows").whereEqualTo("targetId", targetUid)
+        } else {
+            db.collection("follows")
+                .whereEqualTo("targetId", targetUid)
+                .whereEqualTo("targetPrivate", false)
+        }
+        if (targetUid != currentUid && isTargetPrivate) {
+            return kotlinx.coroutines.flow.flowOf(emptyList())
+        }
+        return query.snapshots()
             .map { snap -> snap.toObjects(FollowEdge::class.java, estimate) }
+            .catch { err ->
+                if (err is CancellationException) throw err
+                emit(emptyList())
+            }
+    }
+
+    fun observeFollowingOf(
+        followerUid: String,
+        currentUid: String = auth.currentUser?.uid.orEmpty()
+    ): Flow<List<FollowEdge>> {
+        val query = if (followerUid == currentUid) {
+            db.collection("follows").whereEqualTo("followerId", followerUid)
+        } else {
+            db.collection("follows")
+                .whereEqualTo("followerId", followerUid)
+                .whereEqualTo("targetPrivate", false)
+        }
+        return query.snapshots()
+            .map { snap -> snap.toObjects(FollowEdge::class.java, estimate) }
+            .catch { err ->
+                if (err is CancellationException) throw err
+                emit(emptyList())
+            }
+    }
 
     // --- Profile Extended Update (with website + privacy badge) ---
     suspend fun updateExtendedProfile(
@@ -547,17 +674,24 @@ class VybesSocialExtrasRepository(
             if (pubUpdates.size > 1) {
                 db.collection("public_profiles").document(uid).update(pubUpdates).await()
             }
+            if (fields.containsKey("privateAccount")) {
+                syncPrivacyFlags(db, uid, fields["privateAccount"] as Boolean)
+            }
         }
 
     suspend fun updateSafetyList(field: String, updatedList: List<String>): Result<Unit> =
         runOpUnit(OperationType.UPDATE, "users") { uid ->
             require(field in listOf("blockedUids", "restrictedUids", "mutedUids", "closeFriendUids", "hiddenWords"))
+            val clean = updatedList.distinct().take(100)
             db.collection("users").document(uid).update(
                 mapOf(
-                    field to updatedList.distinct().take(100),
+                    field to clean,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            if (field == "closeFriendUids") {
+                syncCloseFriendsFlags(db, uid, clean)
+            }
         }
 
     // --- Reporting & Support Tickets ---
@@ -666,35 +800,96 @@ class VybesSocialExtrasRepository(
         Result.failure(e)
     }
 
-    suspend fun deleteAccountAndData(reauthPassword: String? = null): Result<Unit> = try {
+    data class AccountDeletionResult(
+        val vybesDataDeleted: Boolean,
+        val sharedAuthIdentityDeleted: Boolean,
+        val partialFailures: List<String> = emptyList()
+    )
+
+    /**
+     * Deletes VYBES-scoped data inside the named VYBES Firestore database.
+     * Because Firebase Auth is shared with sibling apps, deleting the Auth identity
+     * is strictly opt-in and requires [deleteSharedAuthIdentity] = true AND
+     * [confirmationPhrase] == "DELETE_SHARED_AUTH_ACCOUNT".
+     * Reports any individual cleanup step failures via [AccountDeletionResult.partialFailures].
+     */
+    suspend fun deleteAccountAndData(
+        reauthPassword: String? = null,
+        deleteSharedAuthIdentity: Boolean = false,
+        confirmationPhrase: String = ""
+    ): Result<AccountDeletionResult> = try {
         val user = auth.currentUser ?: error("Not signed in")
         val uid = user.uid
+        if (deleteSharedAuthIdentity && confirmationPhrase != "DELETE_SHARED_AUTH_ACCOUNT") {
+            error("Explicit confirmation required before deleting your shared Firebase login.")
+        }
         if (!reauthPassword.isNullOrBlank() && !user.email.isNullOrBlank()) {
             val cred = EmailAuthProvider.getCredential(user.email!!, reauthPassword)
             user.reauthenticate(cred).await()
         }
-        // Release username reservation
-        val pubSnap = runCatching { db.collection("public_profiles").document(uid).get().await() }.getOrNull()
-        val username = pubSnap?.getString("username")?.lowercase()?.trim()
-        if (!username.isNullOrBlank()) {
-            runCatching { db.collection("usernames").document(username).delete().await() }
+        val partialFailures = mutableListOf<String>()
+        suspend fun runCleanupStep(step: String, block: suspend () -> Unit) {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                partialFailures.add(step)
+            }
         }
-        // Delete user-owned profile docs & subcollections best-effort
+        // Release username reservation in VYBES named database
+        var username: String? = null
+        runCleanupStep("public_profile_read") {
+            val pubSnap = db.collection("public_profiles").document(uid).get().await()
+            username = pubSnap.getString("username")?.lowercase()?.trim()
+        }
+        if (!username.isNullOrBlank()) {
+            runCleanupStep("username_release") {
+                db.collection("usernames").document(username!!).delete().await()
+            }
+        }
+        // Delete VYBES-owned profile docs & subcollections and record partial failures
         listOf(
             "liked_tracks", "recently_played", "downloads", "saved_posts",
             "saved_reels", "notifications", "sessions", "search_history",
             "music_signals", "music_prefs", "fcm_tokens"
         ).forEach { sub ->
-            runCatching {
+            runCleanupStep("sub_$sub") {
                 val col = db.collection("users").document(uid).collection(sub).get().await()
                 col.documents.forEach { it.reference.delete().await() }
             }
         }
-        runCatching { db.collection("public_profiles").document(uid).delete().await() }
-        runCatching { db.collection("users").document(uid).delete().await() }
-        // Finally delete Firebase Auth user
-        user.delete().await()
-        Result.success(Unit)
+        runCleanupStep("note_delete") {
+            db.collection("notes").document(uid).delete().await()
+        }
+        val usernameStepFailed =
+            partialFailures.contains("public_profile_read") || partialFailures.contains("username_release")
+        if (!usernameStepFailed) {
+            runCleanupStep("public_profile_delete") {
+                db.collection("public_profiles").document(uid).delete().await()
+            }
+        } else {
+            partialFailures.add("public_profile_delete_deferred")
+        }
+        runCleanupStep("user_doc_delete") {
+            db.collection("users").document(uid).delete().await()
+        }
+
+        var deletedAuthIdentity = false
+        if (deleteSharedAuthIdentity) {
+            user.delete().await()
+            deletedAuthIdentity = true
+        } else {
+            // Sign out locally without deleting the shared Firebase Auth identity
+            auth.signOut()
+        }
+        Result.success(
+            AccountDeletionResult(
+                vybesDataDeleted = true,
+                sharedAuthIdentityDeleted = deletedAuthIdentity,
+                partialFailures = partialFailures.toList()
+            )
+        )
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {

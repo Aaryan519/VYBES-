@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full-length music playback engine for VYBES Music:
@@ -59,7 +60,13 @@ class YouTubePlayerController private constructor(private val appContext: Contex
     private var progressJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var radioPrefetchJob: Job? = null
+    private var pendingAutoSkipJob: Job? = null
     private var consecutiveFailures = 0
+    private val activeLoadToken = AtomicLong(0L)
+    private val shuffleHistory = ArrayDeque<Int>()
+    private val playbackPrefs by lazy {
+        appContext.getSharedPreferences("vybes_music_playback_snapshot", Context.MODE_PRIVATE)
+    }
 
     // Optional hooks for host integration (e.g. pausing VYBES social player & logging history)
     var onStartExternalPause: (() -> Unit)? = null
@@ -108,29 +115,37 @@ class YouTubePlayerController private constructor(private val appContext: Contex
     }
 
     fun playTrack(track: MusicTrack, queue: List<MusicTrack> = listOf(track)) {
-        val safeQueue = if (queue.isEmpty()) listOf(track) else queue
-        val idx = safeQueue.indexOfFirst { it.stableKey == track.stableKey }.coerceAtLeast(0)
+        pendingAutoSkipJob?.cancel()
+        val dedupedQueue = if (queue.isEmpty()) listOf(track) else queue.distinctBy { it.stableKey }
+        val finalQueue = if (dedupedQueue.any { it.stableKey == track.stableKey }) dedupedQueue else listOf(track) + dedupedQueue
+        val idx = finalQueue.indexOfFirst { it.stableKey == track.stableKey }.coerceAtLeast(0)
         consecutiveFailures = 0
+        shuffleHistory.clear()
         _state.update {
             it.copy(
-                queue = safeQueue,
+                queue = finalQueue,
                 queueIndex = idx,
-                currentTrack = safeQueue[idx],
+                currentTrack = finalQueue[idx],
                 positionMs = 0L,
-                durationMs = safeQueue[idx].durationMs,
+                durationMs = finalQueue[idx].durationMs,
                 errorMessage = null
             )
         }
+        persistPlaybackSnapshot()
         loadCurrentTrack(startPositionMs = 0L, autoPlay = true)
     }
 
     fun playQueueAt(index: Int) {
+        pendingAutoSkipJob?.cancel()
         val q = _state.value.queue
         if (index !in q.indices) return
+        val prevIdx = _state.value.queueIndex
+        if (prevIdx in q.indices && prevIdx != index) shuffleHistory.addLast(prevIdx)
         consecutiveFailures = 0
         _state.update {
             it.copy(queueIndex = index, currentTrack = q[index], positionMs = 0L, errorMessage = null)
         }
+        persistPlaybackSnapshot()
         loadCurrentTrack(startPositionMs = 0L, autoPlay = true)
     }
 
@@ -177,6 +192,7 @@ class YouTubePlayerController private constructor(private val appContext: Contex
     }
 
     fun removeQueueItem(index: Int) {
+        pendingAutoSkipJob?.cancel()
         val snap = _state.value
         if (index !in snap.queue.indices) return
         val mutable = snap.queue.toMutableList().apply { removeAt(index) }
@@ -224,8 +240,26 @@ class YouTubePlayerController private constructor(private val appContext: Contex
     }
 
     fun pause() {
+        pendingAutoSkipJob?.cancel()
         pausedByTransientFocus = false
+        com.example.call.VybesCallRuntime.onUserManualPauseYouTube()
         pauseInternal()
+        persistPlaybackSnapshot()
+    }
+
+    fun pauseForExternalMedia() {
+        pendingAutoSkipJob?.cancel()
+        pausedByTransientFocus = false
+        if (_state.value.isPlaying) {
+            pauseInternal()
+        }
+    }
+
+    fun resumeAfterExternalCall() {
+        if (com.example.call.VybesCallRuntime.isCallAudioActive()) return
+        if (_state.value.currentTrack != null && !_state.value.isPlaying) {
+            resumeInternal()
+        }
     }
 
     private fun pauseInternal() {
@@ -239,6 +273,7 @@ class YouTubePlayerController private constructor(private val appContext: Contex
     }
 
     private fun resumeInternal() {
+        if (com.example.call.VybesCallRuntime.isCallAudioActive()) return
         val snap = _state.value
         if (snap.currentTrack == null) return
         onStartExternalPause?.invoke()
@@ -272,6 +307,7 @@ class YouTubePlayerController private constructor(private val appContext: Contex
     }
 
     fun skipNext(isAutoAdvance: Boolean = false) {
+        pendingAutoSkipJob?.cancel()
         val snap = _state.value
         if (isAutoAdvance && snap.sleepTimerOption == SleepTimerOption.END_OF_TRACK) {
             pause()
@@ -286,7 +322,12 @@ class YouTubePlayerController private constructor(private val appContext: Contex
             return
         }
         val nextIndex = when {
-            snap.shuffleEnabled && q.size > 1 -> q.indices.filterNot { it == snap.queueIndex }.random()
+            snap.shuffleEnabled && q.size > 1 -> {
+                val recent = shuffleHistory.takeLast(minOf(q.size - 1, 5)).toSet()
+                val candidates = q.indices.filter { it != snap.queueIndex && it !in recent }
+                    .ifEmpty { q.indices.filterNot { it == snap.queueIndex } }
+                candidates.random()
+            }
             snap.queueIndex < q.lastIndex -> snap.queueIndex + 1
             snap.repeatMode == RepeatMode.ALL -> 0
             else -> {
@@ -298,13 +339,17 @@ class YouTubePlayerController private constructor(private val appContext: Contex
                 return
             }
         }
+        if (snap.queueIndex in q.indices) shuffleHistory.addLast(snap.queueIndex)
+        if (shuffleHistory.size > 100) shuffleHistory.removeFirst()
         _state.update {
             it.copy(queueIndex = nextIndex, currentTrack = q[nextIndex], positionMs = 0L, errorMessage = null)
         }
+        persistPlaybackSnapshot()
         loadCurrentTrack(0L, true)
     }
 
     fun skipPrevious() {
+        pendingAutoSkipJob?.cancel()
         val snap = _state.value
         if (snap.positionMs > 4000L) {
             seekTo(0L)
@@ -312,10 +357,15 @@ class YouTubePlayerController private constructor(private val appContext: Contex
         }
         val q = snap.queue
         if (q.isEmpty()) return
-        val prevIndex = if (snap.queueIndex > 0) snap.queueIndex - 1 else q.lastIndex
+        val prevIndex = if (snap.shuffleEnabled && shuffleHistory.isNotEmpty()) {
+            shuffleHistory.removeLast().takeIf { it in q.indices } ?: if (snap.queueIndex > 0) snap.queueIndex - 1 else q.lastIndex
+        } else {
+            if (snap.queueIndex > 0) snap.queueIndex - 1 else q.lastIndex
+        }
         _state.update {
             it.copy(queueIndex = prevIndex, currentTrack = q[prevIndex], positionMs = 0L, errorMessage = null)
         }
+        persistPlaybackSnapshot()
         loadCurrentTrack(0L, true)
     }
 
@@ -469,19 +519,23 @@ class YouTubePlayerController private constructor(private val appContext: Contex
 
     private fun loadCurrentTrack(startPositionMs: Long, autoPlay: Boolean) {
         val track = _state.value.currentTrack ?: return
+        val loadToken = activeLoadToken.incrementAndGet()
+        pendingAutoSkipJob?.cancel()
         loadJob?.cancel()
+        releaseMediaPlayer()
         onStartExternalPause?.invoke()
-        onTrackStarted?.invoke(track)
 
         _state.update {
             it.copy(
                 isBuffering = true,
+                isPlaying = false,
                 errorMessage = null,
                 resolvedVideoId = track.youtubeVideoId
             )
         }
 
         if (_state.value.activeMode == NowPlayingTab.VIDEO && !track.youtubeVideoId.isNullOrBlank()) {
+            onTrackStarted?.invoke(track)
             onVideoCommand?.invoke(VideoCommand.Load(track.youtubeVideoId, (startPositionMs / 1000L).toInt(), autoPlay))
             _state.update { it.copy(isBuffering = false, isPlaying = autoPlay, streamSourceLabel = "YouTube Video") }
             return
@@ -489,14 +543,19 @@ class YouTubePlayerController private constructor(private val appContext: Contex
 
         loadJob = scope.launch {
             if (!requestAudioFocus()) {
-                _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                if (loadToken == activeLoadToken.get()) {
+                    _state.update { it.copy(isBuffering = false, isPlaying = false) }
+                }
                 return@launch
             }
 
             // 1. Offline encrypted blob check (instant offline playback)
             val cachedOfflineFile = offlineRepository.decryptToPlayCache(track)
+            if (loadToken != activeLoadToken.get()) return@launch
             if (cachedOfflineFile != null) {
                 prepareMediaPlayer(
+                    loadToken = loadToken,
+                    track = track,
                     localFilePath = cachedOfflineFile.absolutePath,
                     contentUri = null,
                     httpUrl = null,
@@ -510,6 +569,8 @@ class YouTubePlayerController private constructor(private val appContext: Contex
             // 2. Local MediaStore content URI check
             if (!track.localContentUri.isNullOrBlank()) {
                 prepareMediaPlayer(
+                    loadToken = loadToken,
+                    track = track,
                     localFilePath = null,
                     contentUri = Uri.parse(track.localContentUri),
                     httpUrl = null,
@@ -520,10 +581,13 @@ class YouTubePlayerController private constructor(private val appContext: Contex
                 return@launch
             }
 
-            // 3. Full-length remote stream resolver
+            // 3. Full-length remote stream resolver (strictly identity-verified)
             val resolved = youTubeRepository.resolveFullAudioStream(track)
+            if (loadToken != activeLoadToken.get()) return@launch
             if (resolved != null) {
                 prepareMediaPlayer(
+                    loadToken = loadToken,
+                    track = track,
                     localFilePath = null,
                     contentUri = null,
                     httpUrl = resolved.url,
@@ -533,7 +597,8 @@ class YouTubePlayerController private constructor(private val appContext: Contex
                 )
                 prefetchRadioIfNeeded(forceStartNext = false)
             } else if (!track.youtubeVideoId.isNullOrBlank() && onVideoCommand != null) {
-                // Graceful fallback to embedded YouTube IFrame player when direct audio is temporarily unavailable
+                // Graceful fallback to the EXACT same YouTube videoId when direct audio is unavailable
+                onTrackStarted?.invoke(track)
                 _state.update {
                     it.copy(
                         activeMode = NowPlayingTab.VIDEO,
@@ -546,12 +611,14 @@ class YouTubePlayerController private constructor(private val appContext: Contex
                 }
                 onVideoCommand?.invoke(VideoCommand.Load(track.youtubeVideoId, (startPositionMs / 1000L).toInt(), autoPlay))
             } else {
-                handleUnrecoverableStreamError("Unable to load full-length audio for \"${track.title}\"")
+                handleUnrecoverableStreamError(loadToken, "Unable to load full-length audio for \"${track.title}\"")
             }
         }
     }
 
     private fun prepareMediaPlayer(
+        loadToken: Long,
+        track: MusicTrack,
         localFilePath: String?,
         contentUri: Uri?,
         httpUrl: String?,
@@ -559,6 +626,7 @@ class YouTubePlayerController private constructor(private val appContext: Contex
         startPositionMs: Long,
         autoPlay: Boolean
     ) {
+        if (loadToken != activeLoadToken.get()) return
         releaseMediaPlayer()
         runCatching {
             val mp = MediaPlayer().apply {
@@ -575,16 +643,22 @@ class YouTubePlayerController private constructor(private val appContext: Contex
                     else -> error("No media source")
                 }
                 setOnPreparedListener { prepared ->
+                    // Discard stale prepared callbacks from superseded tracks
+                    if (loadToken != activeLoadToken.get() || mediaPlayer !== prepared) {
+                        runCatching { prepared.release() }
+                        return@setOnPreparedListener
+                    }
                     consecutiveFailures = 0
                     attachAudioEffects(prepared.audioSessionId)
                     applyPlaybackParams(_state.value.playbackSpeed)
                     if (startPositionMs > 0L) runCatching { prepared.seekTo(startPositionMs.toInt()) }
-                    val dur = prepared.duration.toLong().takeIf { it > 0L } ?: _state.value.durationMs
+                    val dur = prepared.duration.toLong().takeIf { it > 0L } ?: track.durationMs
                     if (autoPlay) {
                         acquireWakeLock()
                         VYBESMusicPlaybackService.ensureRunning(appContext)
                         prepared.start()
                     }
+                    onTrackStarted?.invoke(track)
                     _state.update {
                         it.copy(
                             isBuffering = false,
@@ -595,30 +669,52 @@ class YouTubePlayerController private constructor(private val appContext: Contex
                         )
                     }
                 }
-                setOnCompletionListener {
+                setOnCompletionListener { completed ->
+                    if (loadToken != activeLoadToken.get() || mediaPlayer !== completed) return@setOnCompletionListener
                     skipNext(isAutoAdvance = true)
                 }
-                setOnErrorListener { _, _, _ ->
-                    handleUnrecoverableStreamError("Stream interrupted — trying next track")
+                setOnErrorListener { errored, _, _ ->
+                    if (loadToken != activeLoadToken.get() || mediaPlayer !== errored) return@setOnErrorListener true
+                    handleUnrecoverableStreamError(loadToken, "Stream interrupted for \"${track.title}\". Tap retry or next.")
                     true
                 }
                 prepareAsync()
             }
             mediaPlayer = mp
         }.onFailure { err ->
-            handleUnrecoverableStreamError(err.localizedMessage ?: "Playback failed")
+            handleUnrecoverableStreamError(loadToken, err.localizedMessage ?: "Playback failed")
         }
     }
 
-    private fun handleUnrecoverableStreamError(message: String) {
+    private fun handleUnrecoverableStreamError(loadToken: Long, message: String) {
+        if (loadToken != activeLoadToken.get()) return
         releaseWakeLock()
         consecutiveFailures++
         _state.update { it.copy(isBuffering = false, isPlaying = false, errorMessage = message) }
-        if (consecutiveFailures < MAX_CONSECUTIVE_SKIPS && _state.value.queue.size > 1) {
-            scope.launch {
-                delay(700L)
-                skipNext(isAutoAdvance = false)
+        // Only auto-skip if this exact load is still active and user has NOT intervened
+        pendingAutoSkipJob?.cancel()
+        if (_state.value.autoplayRadioEnabled && consecutiveFailures < MAX_CONSECUTIVE_SKIPS && _state.value.queue.size > 1) {
+            pendingAutoSkipJob = scope.launch {
+                delay(1200L)
+                if (loadToken == activeLoadToken.get() && !_state.value.isPlaying) {
+                    skipNext(isAutoAdvance = false)
+                }
             }
+        }
+    }
+
+    private fun persistPlaybackSnapshot() {
+        val snap = _state.value
+        val track = snap.currentTrack ?: return
+        runCatching {
+            playbackPrefs.edit()
+                .putString("last_track_key", track.stableKey)
+                .putString("last_track_title", track.title)
+                .putString("last_track_artist", track.artist)
+                .putLong("last_pos_ms", snap.positionMs)
+                .putBoolean("shuffle", snap.shuffleEnabled)
+                .putString("repeat", snap.repeatMode.name)
+                .apply()
         }
     }
 
@@ -752,7 +848,10 @@ class YouTubePlayerController private constructor(private val appContext: Contex
     }
 
     fun stopAndClear() {
+        activeLoadToken.incrementAndGet()
+        pendingAutoSkipJob?.cancel()
         loadJob?.cancel()
+        shuffleHistory.clear()
         releaseMediaPlayer()
         releaseWakeLock()
         _state.update { MusicPlayerSnapshot(autoplayRadioEnabled = it.autoplayRadioEnabled, eqPreset = it.eqPreset, playbackSpeed = it.playbackSpeed) }

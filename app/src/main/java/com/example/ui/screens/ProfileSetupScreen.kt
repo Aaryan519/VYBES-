@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.app.DatePickerDialog
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,6 +63,8 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.firebase.AccountValidation
 import com.example.data.firebase.VybesRepository
+import com.example.data.firebase.VybesStorageRepository
+import com.example.data.firebase.VybesStorageRules
 import com.example.ui.components.vybesTextFieldColors
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.ElectricPurple
@@ -71,7 +74,6 @@ import com.example.ui.theme.SoftLavender
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VybesAvatar
-import com.example.util.MediaUtils
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Calendar
@@ -96,7 +98,9 @@ fun ProfileSetupScreen(
     }
     var dob by remember { mutableStateOf("") }
     var bio by remember { mutableStateOf("") }
+    val storageRepo = remember(context) { VybesStorageRepository(context) }
     var avatarUrl by remember { mutableStateOf(initialAvatarUrl) }
+    var pendingAvatarUri by remember { mutableStateOf<Uri?>(null) }
     var usernameState by remember { mutableStateOf<UsernameAvailability>(UsernameAvailability.Idle) }
     var isSaving by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -105,10 +109,17 @@ fun ProfileSetupScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                MediaUtils.compressUriToDataUrl(context, uri, maxDimension = 320, quality = 65)
-                    .onSuccess { avatarUrl = it }
-                    .onFailure { errorMessage = "Couldn't load photo. Try another image." }
+            val (mime, size) = storageRepo.inspectUri(uri)
+            VybesStorageRules.validateUploadSpec(
+                VybesStorageRules.MediaCategory.AVATAR,
+                mime,
+                size.coerceAtLeast(0L)
+            ).onSuccess {
+                pendingAvatarUri = uri
+                avatarUrl = uri.toString()
+                errorMessage = null
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Selected image is not supported."
             }
         }
     }
@@ -365,16 +376,31 @@ fun ProfileSetupScreen(
                         errorMessage = null
                         isSaving = true
                         scope.launch {
+                            var uploadedAvatar: VybesStorageRules.UploadedMedia? = null
+                            val resolvedAvatarUrl = if (pendingAvatarUri != null) {
+                                val uploadRes = storageRepo.uploadAndAwait(
+                                    uri = pendingAvatarUri!!,
+                                    category = VybesStorageRules.MediaCategory.AVATAR
+                                )
+                                uploadRes.getOrElse { err ->
+                                    isSaving = false
+                                    errorMessage = err.message ?: "Could not upload profile photo."
+                                    return@launch
+                                }.also { uploadedAvatar = it }.downloadUrl
+                            } else {
+                                avatarUrl
+                            }
                             repository.completeRegistrationTransaction(
                                 displayName = displayName.ifBlank { validUser.getOrThrow() },
                                 rawUsername = validUser.getOrThrow(),
                                 dateOfBirth = dob,
                                 bio = bio,
-                                avatarUrl = avatarUrl
+                                avatarUrl = resolvedAvatarUrl
                             ).onSuccess {
                                 isSaving = false
                                 onCompleted()
                             }.onFailure { err ->
+                                uploadedAvatar?.let { storageRepo.deleteObject(it.storagePath) }
                                 isSaving = false
                                 errorMessage = err.message ?: "Could not save profile. Try another username."
                             }
